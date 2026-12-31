@@ -2,6 +2,8 @@
 
 use std::ops::Range;
 
+use crate::markdown::Enclosing;
+
 /// Replace `range` with `text`, then select `selection`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Edit {
@@ -10,35 +12,46 @@ pub struct Edit {
     pub selection: Range<usize>,
 }
 
-/// Adds or removes an inline marker (`**`, `*` or `` ` ``) around the selection.
-pub fn toggle_inline(text: &[u16], sel: Range<usize>, marker: &str) -> Edit {
-    let marker: Vec<u16> = marker.encode_utf16().collect();
-    let (unit, n) = (marker[0], marker.len());
-    let before = text[..sel.start]
-        .iter()
-        .rev()
-        .take_while(|&&u| u == unit)
-        .count();
-    let after = text[sel.end..].iter().take_while(|&&u| u == unit).count();
-    let around = before.min(after);
-    // `***x***` is both bold and italic: an odd count has a single marker, two
-    // or more have a double one.
-    let wrapped = if n == 1 { around % 2 == 1 } else { around >= n };
+/// Adds an inline marker around the selection, or removes it if it is there.
+///
+/// Elements that contain more than the selection are handled by [`unwrap`].
+pub fn toggle_inline(text: &[u16], sel: Range<usize>, open: &str, close: &str) -> Edit {
+    let open: Vec<u16> = open.encode_utf16().collect();
+    let close: Vec<u16> = close.encode_utf16().collect();
+    let (before, after) = (&text[..sel.start], &text[sel.end..]);
+    let mut wrapped = before.ends_with(&open) && after.starts_with(&close);
+    let unit = open[0];
+    if wrapped && open.iter().all(|&u| u == unit) {
+        // `***x***` is both bold and italic: an odd count has a single marker,
+        // two or more have a double one.
+        let left = before.iter().rev().take_while(|&&u| u == unit).count();
+        let right = after.iter().take_while(|&&u| u == unit).count();
+        wrapped = open.len() > 1 || left.min(right) % 2 == 1;
+    }
     if wrapped {
-        let start = sel.start - n;
+        let start = sel.start - open.len();
         return Edit {
-            range: start..sel.end + n,
+            range: start..sel.end + close.len(),
             text: text[sel.clone()].to_vec(),
             selection: start..start + sel.len(),
         };
     }
-    let mut new = marker.clone();
-    new.extend_from_slice(&text[sel.clone()]);
-    new.extend_from_slice(&marker);
     Edit {
-        selection: sel.start + n..sel.end + n,
+        text: [&open, &text[sel.clone()], &close].concat(),
+        selection: sel.start + open.len()..sel.end + open.len(),
         range: sel,
-        text: new,
+    }
+}
+
+/// Removes the markers at the ends of an element, keeping the selection.
+pub fn unwrap(text: &[u16], sel: Range<usize>, element: &Enclosing) -> Edit {
+    let Enclosing { range, open, close } = element;
+    let inner = range.start + open..range.end - close;
+    let shift = |at: usize| at.clamp(inner.start, inner.end) - open;
+    Edit {
+        range: range.clone(),
+        selection: shift(sel.start)..shift(sel.end),
+        text: text[inner.clone()].to_vec(),
     }
 }
 
@@ -85,9 +98,191 @@ pub fn set_heading(text: &[u16], sel: Range<usize>, level: usize) -> Edit {
     }
 }
 
+/// Line prefixes that the toolbar can add and remove.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Block {
+    Bullet,
+    Number,
+    Task,
+    Quote,
+}
+
+/// A line split into indentation (with quote marks), list marker and content.
+struct Line<'a> {
+    indent: &'a str,
+    marker: Option<(Block, &'a str)>,
+    content: &'a str,
+}
+
+impl<'a> Line<'a> {
+    fn new(line: &'a str) -> Self {
+        let rest = line.trim_start_matches([' ', '\t', '>']);
+        let indent = &line[..line.len() - rest.len()];
+        let marker = list_marker(rest);
+        let content = &rest[marker.map_or(0, |(_, m)| m.len())..];
+        Line {
+            indent,
+            marker,
+            content,
+        }
+    }
+}
+
+fn list_marker(line: &str) -> Option<(Block, &str)> {
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    let (kind, mark) = if digits > 0 && line[digits..].starts_with(['.', ')']) {
+        (Block::Number, digits + 1)
+    } else if line.starts_with(['-', '*', '+']) {
+        (Block::Bullet, 1)
+    } else {
+        return None;
+    };
+    let after = &line[mark..];
+    let blanks = after.len() - after.trim_start_matches(' ').len();
+    if blanks == 0 {
+        return None;
+    }
+    let end = mark + blanks;
+    let boxed = ["[ ] ", "[x] ", "[X] "]
+        .iter()
+        .any(|b| line[end..].starts_with(b));
+    if kind == Block::Bullet && boxed {
+        return Some((Block::Task, &line[..end + 4]));
+    }
+    Some((kind, &line[..end]))
+}
+
+/// Turns the selected lines into a list or a quote, or back into plain text.
+pub fn toggle_block(text: &[u16], sel: Range<usize>, block: Block) -> Edit {
+    let newline = u16::from(b'\n');
+    let start = text[..sel.start]
+        .iter()
+        .rposition(|&u| u == newline)
+        .map_or(0, |i| i + 1);
+    // A selection that ends at the start of a line does not include that line.
+    let last = if sel.end > sel.start && text[sel.end - 1] == newline {
+        sel.end - 1
+    } else {
+        sel.end
+    };
+    let end = text[last..]
+        .iter()
+        .position(|&u| u == newline)
+        .map_or(text.len(), |i| last + i);
+    let old = String::from_utf16_lossy(&text[start..end]);
+    let lines: Vec<&str> = old.split('\n').collect();
+    let single = lines.len() == 1;
+    let counts = |line: &str| single || !line.trim().is_empty();
+    let has = |line: &str| match block {
+        Block::Quote => line.trim_start().starts_with('>'),
+        _ => Line::new(line)
+            .marker
+            .is_some_and(|(kind, _)| kind == block),
+    };
+    let remove = lines.iter().filter(|l| counts(l)).all(|l| has(l));
+
+    let mut number = 0;
+    let new: Vec<String> = lines
+        .iter()
+        .map(|&line| {
+            if block == Block::Quote {
+                return if remove {
+                    let rest = line.trim_start();
+                    let rest = rest.strip_prefix('>').unwrap_or(rest);
+                    rest.strip_prefix(' ').unwrap_or(rest).to_string()
+                } else if line.trim().is_empty() && !single {
+                    // Keeps the paragraphs in a single quote.
+                    format!(">{line}")
+                } else {
+                    format!("> {line}")
+                };
+            }
+            if !counts(line) {
+                return line.to_string();
+            }
+            let Line {
+                indent, content, ..
+            } = Line::new(line);
+            number += 1;
+            let marker = match block {
+                _ if remove => String::new(),
+                Block::Number => format!("{number}. "),
+                Block::Task => "- [ ] ".to_string(),
+                Block::Bullet | Block::Quote => "- ".to_string(),
+            };
+            format!("{indent}{marker}{content}")
+        })
+        .collect();
+    let new: Vec<u16> = new.join("\n").encode_utf16().collect();
+    let selection = if sel.is_empty() {
+        // Stay at the same distance from the end of the line.
+        let caret = start + new.len().saturating_sub(end - sel.end);
+        caret..caret
+    } else {
+        start..start + new.len()
+    };
+    Edit {
+        range: start..end,
+        text: new,
+        selection,
+    }
+}
+
+/// What Return does at the end of a list item: starts the next one, or ends the
+/// list if the item is empty. `None` means a normal line break.
+pub fn continue_list(text: &[u16], sel: Range<usize>) -> Option<Edit> {
+    let newline = u16::from(b'\n');
+    let start = text[..sel.start]
+        .iter()
+        .rposition(|&u| u == newline)
+        .map_or(0, |i| i + 1);
+    let head = String::from_utf16_lossy(&text[start..sel.start]);
+    let line = Line::new(&head);
+    let (kind, marker) = line.marker?;
+    let ends = text.get(sel.end).is_none_or(|&u| u == newline);
+    if line.content.is_empty() && ends {
+        let indent = line.indent.encode_utf16().count();
+        let caret = start + indent;
+        return Some(Edit {
+            range: caret..sel.end,
+            text: Vec::new(),
+            selection: caret..caret,
+        });
+    }
+    let next = match kind {
+        Block::Number => {
+            let digits = marker.bytes().take_while(u8::is_ascii_digit).count();
+            let n: u64 = marker[..digits].parse().ok()?;
+            format!("{}{}", n.saturating_add(1), &marker[digits..])
+        }
+        Block::Task => marker.replace(['x', 'X'], " "),
+        _ => marker.to_string(),
+    };
+    let new: Vec<u16> = format!("\n{}{next}", line.indent).encode_utf16().collect();
+    let caret = sel.start + new.len();
+    Some(Edit {
+        range: sel,
+        text: new,
+        selection: caret..caret,
+    })
+}
+
+/// Range of a line, counted from 1, without its line break.
+pub fn line_range(text: &[u16], number: usize) -> Option<Range<usize>> {
+    let mut start = 0;
+    text.split(|&u| u == u16::from(b'\n'))
+        .enumerate()
+        .find_map(|(i, line)| {
+            let range = start..start + line.len();
+            start = range.end + 1;
+            (i + 1 == number).then_some(range)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::markdown::{Document, flag};
 
     /// Runs a command on text where `|` marks the selection ends.
     fn run(input: &str, f: impl Fn(&[u16], Range<usize>) -> Edit) -> String {
@@ -104,8 +299,8 @@ mod tests {
 
     #[test]
     fn inline_markers_toggle() {
-        let bold = |s: &str| run(s, |t, r| toggle_inline(t, r, "**"));
-        let italic = |s: &str| run(s, |t, r| toggle_inline(t, r, "*"));
+        let bold = |s: &str| run(s, |t, r| toggle_inline(t, r, "**", "**"));
+        let italic = |s: &str| run(s, |t, r| toggle_inline(t, r, "*", "*"));
         assert_eq!(bold("a |b| c"), "a **|b|** c");
         assert_eq!(bold("a **|b|** c"), "a |b| c");
         assert_eq!(bold("*|b|*"), "***|b|***");
@@ -113,6 +308,77 @@ mod tests {
         assert_eq!(italic("***|b|***"), "**|b|**");
         assert_eq!(bold("|"), "**||**");
         assert_eq!(bold("**||**"), "||");
+    }
+
+    #[test]
+    fn tags_toggle() {
+        let u = |s: &str| run(s, |t, r| toggle_inline(t, r, "<u>", "</u>"));
+        assert_eq!(u("a |b|"), "a <u>|b|</u>");
+        assert_eq!(u("a <u>|b|</u>"), "a |b|");
+    }
+
+    #[test]
+    fn unwraps_around_the_selection() {
+        let f = |s: &str| {
+            run(s, |t, r| {
+                let doc = Document::parse(&String::from_utf16(t).unwrap());
+                unwrap(t, r.clone(), &doc.enclosing(flag::BOLD, &r).unwrap())
+            })
+        };
+        assert_eq!(f("a **b|c** d"), "a b||c d");
+        assert_eq!(f("a |**bc**| d"), "a |bc| d");
+        assert_eq!(f("a *|*bc** d"), "a ||bc d");
+    }
+
+    #[test]
+    fn lists_toggle() {
+        let f = |s: &str, b| run(s, move |t, r| toggle_block(t, r, b));
+        assert_eq!(f("a|b", Block::Bullet), "- a||b");
+        assert_eq!(f("- a|b", Block::Bullet), "a||b");
+        assert_eq!(f("|", Block::Bullet), "- ||");
+        assert_eq!(f("-| a", Block::Bullet), "|| a".replace(' ', ""));
+        assert_eq!(f("|a\n\n  b|", Block::Number), "|1. a\n\n  2. b|");
+        assert_eq!(f("|a\n|b", Block::Bullet), "|- a|\nb");
+        assert_eq!(f("|- a\n2. b|", Block::Task), "|- [ ] a\n- [ ] b|");
+        assert_eq!(f("- [x] a|", Block::Bullet), "- a||");
+        assert_eq!(f("> a|", Block::Bullet), "> - a||");
+        assert_eq!(f("*a*|", Block::Bullet), "- *a*||");
+    }
+
+    #[test]
+    fn quotes_toggle() {
+        let f = |s: &str| run(s, |t, r| toggle_block(t, r, Block::Quote));
+        assert_eq!(f("|a\n\nb|"), "|> a\n>\n> b|");
+        assert_eq!(f("|> a\n>\n> b|"), "|a\n\nb|");
+        assert_eq!(f("> > a|"), "> a||");
+    }
+
+    #[test]
+    fn return_continues_lists() {
+        let f = |s: &str| {
+            let at = s.find('|').unwrap();
+            let text: Vec<u16> = s.replace('|', "").encode_utf16().collect();
+            continue_list(&text, at..at)?;
+            Some(run(s, |t, r| continue_list(t, r).unwrap()))
+        };
+        assert_eq!(f("- a|").unwrap(), "- a\n- ||");
+        assert_eq!(f("  9. a|b").unwrap(), "  9. a\n  10. ||b");
+        assert_eq!(f("- [x] a|").unwrap(), "- [x] a\n- [ ] ||");
+        assert_eq!(f("> - a|").unwrap(), "> - a\n> - ||");
+        assert_eq!(f("- a\n- |").unwrap(), "- a\n||");
+        assert_eq!(f("a|"), None);
+        assert_eq!(f("|- a"), None);
+        assert_eq!(f("**a**|"), None);
+    }
+
+    #[test]
+    fn finds_lines() {
+        let text: Vec<u16> = "ab\n\nc".encode_utf16().collect();
+        assert_eq!(line_range(&text, 1), Some(0..2));
+        assert_eq!(line_range(&text, 2), Some(3..3));
+        assert_eq!(line_range(&text, 3), Some(4..5));
+        assert_eq!(line_range(&text, 4), None);
+        assert_eq!(line_range(&text, 0), None);
     }
 
     #[test]

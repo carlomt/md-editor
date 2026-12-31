@@ -8,14 +8,14 @@ use std::ops::Range;
 
 use block2::RcBlock;
 use objc2::rc::{Allocated, Retained};
-use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAlert, NSAutoresizingMaskOptions, NSBackingStoreType, NSControlStateValueOff,
-    NSControlStateValueOn, NSDocument, NSDocumentController, NSMenuItem, NSModalResponseOK,
-    NSSavePanel, NSScrollView, NSTextDelegate, NSTextInputClient, NSTextStorage,
-    NSTextStorageDelegate, NSTextStorageEditActions, NSTextView, NSTextViewDelegate, NSWindow,
-    NSWindowController, NSWindowStyleMask, NSWorkspace,
+    NSAlert, NSAlertFirstButtonReturn, NSAutoresizingMaskOptions, NSBackingStoreType,
+    NSControlStateValueOff, NSControlStateValueOn, NSDocument, NSDocumentController, NSMenuItem,
+    NSModalResponseOK, NSPopUpButton, NSSavePanel, NSScrollView, NSTextDelegate, NSTextField,
+    NSTextInputClient, NSTextStorage, NSTextStorageDelegate, NSTextStorageEditActions, NSTextView,
+    NSTextViewDelegate, NSWindow, NSWindowController, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
     NSArray, NSData, NSError, NSInteger, NSNotFound, NSNotification, NSObjectProtocol, NSPoint,
@@ -23,13 +23,14 @@ use objc2_foundation::{
 };
 use objc2_uniform_type_identifiers::UTType;
 
+use super::format_bar::{FormatBar, State};
 use super::menu::tr;
 use super::print::PrintJob;
 use super::text_view::EditorView;
 use super::theme;
-use crate::edit::{self, Edit};
+use crate::edit::{self, Block, Edit};
 use crate::export;
-use crate::markdown::{Document, Run, Style, dirty_range};
+use crate::markdown::{Document, ListMarker, Run, Style, dirty_range, flag};
 
 const BOM: &str = "\u{feff}";
 
@@ -47,6 +48,7 @@ pub struct Ivars {
     loaded: RefCell<String>,
     has_bom: Cell<bool>,
     view: OnceCell<Retained<EditorView>>,
+    bar: OnceCell<FormatBar>,
     shown: RefCell<Shown>,
     /// Characters changed since the last restyle.
     edited: RefCell<Option<Range<usize>>>,
@@ -125,12 +127,19 @@ define_class!(
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
             let action = item.action();
-            if action == Some(sel!(toggleSource:)) {
+            if action == Some(sel!(mdeToggleSource:)) {
                 item.setState(if self.ivars().source.get() {
                     NSControlStateValueOn
                 } else {
                     NSControlStateValueOff
                 });
+            }
+            if action == Some(sel!(mdeToggleFormatBar:)) {
+                item.setTitle(&NSString::from_str(if bar_hidden() {
+                    tr("Show Toolbar", "Mostra barra strumenti")
+                } else {
+                    tr("Hide Toolbar", "Nascondi barra strumenti")
+                }));
             }
             if action == Some(sel!(exportPDF:)) || action == Some(sel!(printDocument:)) {
                 !self.is_printing()
@@ -139,7 +148,7 @@ define_class!(
             }
         }
 
-        #[unsafe(method(toggleSource:))]
+        #[unsafe(method(mdeToggleSource:))]
         fn toggle_source(&self, _sender: Option<&AnyObject>) {
             let source = &self.ivars().source;
             source.set(!source.get());
@@ -164,19 +173,65 @@ define_class!(
             self.set_font_size(theme::DEFAULT_SIZE);
         }
 
-        #[unsafe(method(toggleBold:))]
+        #[unsafe(method(mdeToggleBold:))]
         fn toggle_bold(&self, _sender: Option<&AnyObject>) {
-            self.edit(|text, sel| edit::toggle_inline(text, sel, "**"));
+            self.toggle_inline(flag::BOLD, "**", "**");
         }
 
-        #[unsafe(method(toggleItalic:))]
+        #[unsafe(method(mdeToggleItalic:))]
         fn toggle_italic(&self, _sender: Option<&AnyObject>) {
-            self.edit(|text, sel| edit::toggle_inline(text, sel, "*"));
+            self.toggle_inline(flag::ITALIC, "*", "*");
         }
 
-        #[unsafe(method(toggleCode:))]
+        #[unsafe(method(mdeToggleUnderline:))]
+        fn toggle_underline(&self, _sender: Option<&AnyObject>) {
+            self.toggle_inline(flag::UNDERLINE, "<u>", "</u>");
+        }
+
+        #[unsafe(method(mdeToggleStrikethrough:))]
+        fn toggle_strikethrough(&self, _sender: Option<&AnyObject>) {
+            self.toggle_inline(flag::STRIKE, "~~", "~~");
+        }
+
+        #[unsafe(method(mdeToggleCode:))]
         fn toggle_code(&self, _sender: Option<&AnyObject>) {
-            self.edit(|text, sel| edit::toggle_inline(text, sel, "`"));
+            self.toggle_inline(flag::CODE, "`", "`");
+        }
+
+        #[unsafe(method(mdeToggleBulletList:))]
+        fn toggle_bullet_list(&self, _sender: Option<&AnyObject>) {
+            self.edit(|text, sel| edit::toggle_block(text, sel, Block::Bullet));
+        }
+
+        #[unsafe(method(mdeToggleNumberedList:))]
+        fn toggle_numbered_list(&self, _sender: Option<&AnyObject>) {
+            self.edit(|text, sel| edit::toggle_block(text, sel, Block::Number));
+        }
+
+        #[unsafe(method(mdeToggleTaskList:))]
+        fn toggle_task_list(&self, _sender: Option<&AnyObject>) {
+            self.edit(|text, sel| edit::toggle_block(text, sel, Block::Task));
+        }
+
+        #[unsafe(method(mdeToggleQuote:))]
+        fn toggle_quote(&self, _sender: Option<&AnyObject>) {
+            self.edit(|text, sel| edit::toggle_block(text, sel, Block::Quote));
+        }
+
+        #[unsafe(method(mdeToggleFormatBar:))]
+        fn toggle_format_bar(&self, _sender: Option<&AnyObject>) {
+            set_bar_hidden(!bar_hidden(), self.mtm());
+        }
+
+        #[unsafe(method(askForLine:))]
+        fn ask_for_line(&self, _sender: Option<&AnyObject>) {
+            self.ask_line();
+        }
+
+        #[unsafe(method(chooseHeading:))]
+        fn choose_heading(&self, sender: &NSPopUpButton) {
+            let level = sender.selectedTag().clamp(0, 6) as usize;
+            self.edit(|text, sel| edit::set_heading(text, sel, level));
         }
 
         #[unsafe(method(insertLink:))]
@@ -229,6 +284,11 @@ define_class!(
                 self.ivars().touched.set(true);
                 self.restyle();
             }
+        }
+
+        #[unsafe(method(textView:doCommandBySelector:))]
+        fn do_command(&self, _view: &NSTextView, command: Sel) -> bool {
+            command == sel!(insertNewline:) && self.continue_list()
         }
 
         #[unsafe(method(textView:clickedOnLink:atIndex:))]
@@ -315,9 +375,12 @@ impl MarkdownDocument {
             window.setReleasedWhenClosed(false);
             window
         };
-        window.setContentMinSize(NSSize::new(320.0, 240.0));
+        window.setContentMinSize(NSSize::new(420.0, 240.0));
         window.setContentView(Some(&scroll));
         window.setInitialFirstResponder(Some(&view));
+        let bar = FormatBar::new(&window, mtm);
+        bar.set_hidden(bar_hidden());
+        let _ = self.ivars().bar.set(bar);
         window.center();
 
         let controller =
@@ -379,11 +442,7 @@ impl MarkdownDocument {
             (old.text.clone(), old.parsed)
         } else {
             let string = view.string().to_string();
-            let parsed = if source {
-                Document::default()
-            } else {
-                Document::parse(&string)
-            };
+            let parsed = Document::parse(&string);
             (string.encode_utf16().collect(), parsed)
         };
         let length = text.len();
@@ -440,8 +499,41 @@ impl MarkdownDocument {
         }
         // SAFETY: as above.
         unsafe { view.setTypingAttributes(&attributes(&Style::default())) };
-        view.set_decorations(parsed.decorations(caret));
+        view.set_decorations(if source {
+            Vec::new()
+        } else {
+            parsed.decorations(caret)
+        });
         ivars.shown.replace(Shown { text, parsed, runs });
+        self.update_bar();
+    }
+
+    /// Makes the formatting bar reflect the text at the caret.
+    fn update_bar(&self) {
+        let (Some(bar), Some(view)) = (self.ivars().bar.get(), self.ivars().view.get()) else {
+            return;
+        };
+        let selection = view.selectedRange();
+        let sel = selection.location..selection.location + selection.length;
+        let shown = self.ivars().shown.borrow();
+        let paragraph = shown.parsed.paragraph_at(sel.start);
+        let within = |flag| shown.parsed.enclosing(flag, &sel).is_some();
+        bar.update(&State {
+            heading: paragraph.heading,
+            bold: within(flag::BOLD),
+            italic: within(flag::ITALIC),
+            underline: within(flag::UNDERLINE),
+            strike: within(flag::STRIKE),
+            code: within(flag::CODE),
+            list: match paragraph.marker {
+                ListMarker::None => None,
+                ListMarker::Bullet => Some(Block::Bullet),
+                ListMarker::Number(_) => Some(Block::Number),
+                ListMarker::Task => Some(Block::Task),
+            },
+            quote: paragraph.quote > 0,
+            source: self.ivars().source.get(),
+        });
     }
 
     fn set_font_size(&self, size: f64) {
@@ -457,19 +549,28 @@ impl MarkdownDocument {
 
     /// Runs a formatting command as a single undoable edit.
     fn edit(&self, command: impl FnOnce(&[u16], Range<usize>) -> Edit) {
+        self.try_edit(|text, sel| Some(command(text, sel)));
+        // Clicking a button switches it on or off, even when nothing changed.
+        self.update_bar();
+    }
+
+    /// Returns whether the command produced an edit.
+    fn try_edit(&self, command: impl FnOnce(&[u16], Range<usize>) -> Option<Edit>) -> bool {
         let Some(view) = self.ivars().view.get() else {
-            return;
+            return false;
         };
         let selection = view.selectedRange();
         if selection.location == NSNotFound as usize {
-            return;
+            return false;
         }
         let text: Vec<u16> = view.string().to_string().encode_utf16().collect();
         let sel = selection.location..selection.location + selection.length;
         if sel.end > text.len() {
-            return;
+            return false;
         }
-        let edit = command(&text, sel);
+        let Some(edit) = command(&text, sel) else {
+            return false;
+        };
         let range = NSRange::from(edit.range);
         let new = NSString::from_str(&String::from_utf16_lossy(&edit.text));
         if view.shouldChangeTextInRange_replacementString(range, Some(&new)) {
@@ -478,6 +579,61 @@ impl MarkdownDocument {
             view.didChangeText();
             view.setSelectedRange(NSRange::from(edit.selection));
         }
+        true
+    }
+
+    fn toggle_inline(&self, flag: u16, open: &str, close: &str) {
+        self.edit(|text, sel| {
+            let shown = self.ivars().shown.borrow();
+            match shown.parsed.enclosing(flag, &sel) {
+                Some(element) if shown.text == text => edit::unwrap(text, sel, &element),
+                _ => edit::toggle_inline(text, sel, open, close),
+            }
+        });
+    }
+
+    /// Handles Return inside a list.
+    fn continue_list(&self) -> bool {
+        self.try_edit(|text, sel| {
+            let shown = self.ivars().shown.borrow();
+            if shown.parsed.paragraph_at(sel.start).code {
+                return None;
+            }
+            edit::continue_list(text, sel)
+        })
+    }
+
+    /// Asks for a line number and selects that line.
+    fn ask_line(&self) {
+        let (Some(view), Some(window)) = (self.ivars().view.get(), self.windowForSheet()) else {
+            return;
+        };
+        let mtm = self.mtm();
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str(tr("Select Line", "Seleziona riga")));
+        alert.setInformativeText(&NSString::from_str(tr("Line number:", "Numero di riga:")));
+        alert.addButtonWithTitle(&NSString::from_str(tr("Select", "Seleziona")));
+        alert.addButtonWithTitle(&NSString::from_str(tr("Cancel", "Annulla")));
+        let field = NSTextField::initWithFrame(
+            NSTextField::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(200.0, 24.0)),
+        );
+        alert.setAccessoryView(Some(&field));
+        alert.window().setInitialFirstResponder(Some(&field));
+        let view = view.clone();
+        let handler = RcBlock::new(move |response| {
+            if response != NSAlertFirstButtonReturn {
+                return;
+            }
+            let text: Vec<u16> = view.string().to_string().encode_utf16().collect();
+            let number = field.stringValue().to_string().trim().parse();
+            if let Some(line) = number.ok().and_then(|n| edit::line_range(&text, n)) {
+                let range = NSRange::from(line);
+                view.setSelectedRange(range);
+                view.scrollRangeToVisible(range);
+            }
+        });
+        alert.beginSheetModalForWindow_completionHandler(&window, Some(&handler));
     }
 
     fn open_link(&self, link: &str) {
@@ -585,8 +741,30 @@ impl MarkdownDocument {
             return;
         };
         if !self.is_printing() {
-            let job = PrintJob::start(&self.html(), destination, window, self.mtm());
+            let job = PrintJob::start(
+                &self.html(),
+                destination,
+                self.printInfo(),
+                window,
+                self.mtm(),
+            );
             self.ivars().job.replace(Some(job));
+        }
+    }
+}
+
+fn bar_hidden() -> bool {
+    NSUserDefaults::standardUserDefaults().boolForKey(ns_string!("HideToolbar"))
+}
+
+/// Shows or hides the formatting bar in every window.
+fn set_bar_hidden(hidden: bool, mtm: MainThreadMarker) {
+    NSUserDefaults::standardUserDefaults().setBool_forKey(hidden, ns_string!("HideToolbar"));
+    for document in NSDocumentController::sharedDocumentController(mtm).documents() {
+        if let Some(document) = document.downcast_ref::<MarkdownDocument>()
+            && let Some(bar) = document.ivars().bar.get()
+        {
+            bar.set_hidden(hidden);
         }
     }
 }

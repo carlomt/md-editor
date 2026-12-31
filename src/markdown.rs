@@ -36,6 +36,8 @@ pub mod flag {
     pub const COLLAPSED: u16 = 1 << 6;
     /// Keeps its space but is not drawn, because a decoration replaces it.
     pub const INVISIBLE: u16 = 1 << 7;
+    /// `<u>` tags, since Markdown itself has no underline.
+    pub const UNDERLINE: u16 = 1 << 8;
 }
 
 /// What a list line starts with; used to align the text that follows.
@@ -118,16 +120,34 @@ struct Placed {
     kind: Decoration,
 }
 
+/// An inline element and the length of its opening and closing markers.
+struct Span {
+    range: Range<usize>,
+    flag: u16,
+    open: usize,
+    close: usize,
+}
+
+/// An inline element around the selection, in UTF-16 offsets.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Enclosing {
+    pub range: Range<usize>,
+    pub open: usize,
+    pub close: usize,
+}
+
 /// Parsed text, ready to produce runs for any caret position.
 #[derive(Default)]
 pub struct Document {
     cells: Vec<Cell>,
     markers: Vec<Marker>,
+    spans: Vec<Span>,
     decorations: Vec<Placed>,
     links: Vec<Rc<str>>,
     headings: Vec<(String, usize)>,
     /// Byte offset -> UTF-16 offset.
     utf16: Vec<u32>,
+    ends_with_newline: bool,
 }
 
 struct OpenLink {
@@ -145,6 +165,7 @@ impl Document {
         let mut doc = Document {
             cells: vec![Cell::default(); text.len()],
             utf16: utf16_offsets(text),
+            ends_with_newline: text.ends_with('\n'),
             ..Default::default()
         };
         doc.walk(text);
@@ -160,6 +181,7 @@ impl Document {
         let mut links: Vec<OpenLink> = Vec::new();
         let mut heading: Option<OpenHeading> = None;
         let mut slugs = Slugs::default();
+        let mut underlines: Vec<Range<usize>> = Vec::new();
 
         for (event, range) in Parser::new_ext(text, options()).into_offset_iter() {
             // Remember where the visible part of an open link begins and ends.
@@ -185,16 +207,14 @@ impl Document {
                         });
                     }
                     Tag::Strong => {
-                        self.flag(&range, flag::BOLD);
-                        self.wrap(&range, 2);
+                        self.wrap(&range, flag::BOLD, 2, 2);
                     }
                     Tag::Emphasis => {
-                        self.flag(&range, flag::ITALIC);
-                        self.wrap(&range, 1);
+                        self.wrap(&range, flag::ITALIC, 1, 1);
                     }
                     Tag::Strikethrough => {
-                        self.flag(&range, flag::STRIKE);
-                        self.wrap(&range, count(&bytes[range.clone()], b'~').min(2));
+                        let tildes = count(&bytes[range.clone()], b'~').min(2);
+                        self.wrap(&range, flag::STRIKE, tildes, tildes);
                     }
                     Tag::Link {
                         dest_url,
@@ -249,6 +269,7 @@ impl Document {
                     }
                     _ => {}
                 },
+                Event::End(TagEnd::Paragraph | TagEnd::TableCell) => underlines.clear(),
                 Event::End(tag) => match tag {
                     TagEnd::BlockQuote(_) => quote -= 1,
                     TagEnd::List(_) => lists -= 1,
@@ -256,6 +277,7 @@ impl Document {
                         item_starts.pop();
                     }
                     TagEnd::Heading(_) => {
+                        underlines.clear();
                         if let Some(h) = heading.take() {
                             let at = self.utf16[h.start] as usize;
                             self.headings.push((slugs.unique(&h.text), at));
@@ -273,11 +295,20 @@ impl Document {
                     _ => {}
                 },
                 Event::Code(_) => {
-                    self.flag(&range, flag::MONO | flag::CODE);
                     let ticks = count(&bytes[range.clone()], b'`');
-                    self.wrap(&range, ticks);
+                    self.wrap(&range, flag::MONO | flag::CODE, ticks, ticks);
                 }
-                Event::InlineHtml(_) => self.flag(&range, flag::MONO | flag::DIM),
+                Event::InlineHtml(tag) => {
+                    self.flag(&range, flag::MONO | flag::DIM);
+                    if tag.eq_ignore_ascii_case("<u>") {
+                        underlines.push(range);
+                    } else if tag.eq_ignore_ascii_case("</u>")
+                        && let Some(open) = underlines.pop()
+                    {
+                        let whole = open.start..range.end;
+                        self.wrap(&whole, flag::UNDERLINE, open.len(), range.len());
+                    }
+                }
                 Event::Rule => {
                     let line = range.start..line_end(bytes, range.start);
                     self.markers.push(Marker {
@@ -356,11 +387,18 @@ impl Document {
         });
     }
 
-    /// Hides `n` bytes at both ends of an inline element.
-    fn wrap(&mut self, range: &Range<usize>, n: usize) {
-        if range.len() >= 2 * n {
-            self.hide(range.start..range.start + n, range.clone());
-            self.hide(range.end - n..range.end, range.clone());
+    /// Styles an inline element and hides the markers at its ends.
+    fn wrap(&mut self, range: &Range<usize>, flag: u16, open: usize, close: usize) {
+        self.flag(range, flag);
+        if range.len() >= open + close {
+            self.hide(range.start..range.start + open, range.clone());
+            self.hide(range.end - close..range.end, range.clone());
+            self.spans.push(Span {
+                range: range.clone(),
+                flag,
+                open,
+                close,
+            });
         }
     }
 
@@ -541,6 +579,35 @@ impl Document {
                     || !caret.is_some_and(|c| range.start <= c && c <= range.end)
             })
             .collect()
+    }
+
+    /// The innermost element with style `flag` that contains the selection.
+    pub fn enclosing(&self, flag: u16, sel: &Range<usize>) -> Option<Enclosing> {
+        self.spans
+            .iter()
+            .filter(|span| span.flag & flag != 0)
+            .map(|span| Enclosing {
+                range: self.to_utf16(&span.range),
+                open: span.open,
+                close: span.close,
+            })
+            .filter(|e| {
+                if sel.is_empty() {
+                    e.range.start < sel.start && sel.end < e.range.end
+                } else {
+                    e.range.start <= sel.start && sel.end <= e.range.end
+                }
+            })
+            .min_by_key(|e| e.range.len())
+    }
+
+    /// Paragraph style of the line that contains a UTF-16 position.
+    pub fn paragraph_at(&self, at: usize) -> Paragraph {
+        let mut i = self.utf16.partition_point(|&u| (u as usize) < at);
+        if i >= self.cells.len() && !self.ends_with_newline {
+            i = self.cells.len().saturating_sub(1);
+        }
+        self.cells.get(i).map(|c| c.paragraph).unwrap_or_default()
     }
 
     /// Position of the heading that `#anchor` refers to.
@@ -766,6 +833,28 @@ mod tests {
                 Decoration::Checkbox(true)
             ]
         );
+    }
+
+    #[test]
+    fn underline_tags() {
+        assert_eq!(visible("a <u>b **c**</u> <b>d</b>", None), "a b c <b>d</b>");
+        assert_eq!(visible("<u>a\n\nb</u>", None), "<u>a\n\nb</u>");
+        assert!(style_of("x <u>b</u>", "b").has(flag::UNDERLINE));
+    }
+
+    #[test]
+    fn state_at_the_caret() {
+        let doc = Document::parse("è **ab** c\n\n- [ ] x");
+        let bold = |sel: Range<usize>| doc.enclosing(flag::BOLD, &sel).map(|e| e.range);
+        assert_eq!(bold(5..5), Some(2..8));
+        assert_eq!(bold(4..6), Some(2..8));
+        assert_eq!(bold(8..8), None);
+        assert_eq!(bold(6..10), None);
+        assert_eq!(doc.paragraph_at(5).marker, ListMarker::None);
+        assert_eq!(doc.paragraph_at(19).marker, ListMarker::Task);
+        assert_eq!(Document::parse("# a\n").paragraph_at(3).heading, 1);
+        assert_eq!(Document::parse("# a\n").paragraph_at(4).heading, 0);
+        assert_eq!(Document::parse("").paragraph_at(0), Paragraph::default());
     }
 
     #[test]

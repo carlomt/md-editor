@@ -1,6 +1,7 @@
 //! The AppKit side of the application.
 
 mod document;
+mod format_bar;
 mod menu;
 mod print;
 mod text_view;

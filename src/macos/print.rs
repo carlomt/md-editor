@@ -23,6 +23,8 @@ pub struct Ivars {
     window: Retained<NSWindow>,
     /// Where to save the PDF, or `None` to print on paper.
     destination: Option<Retained<NSURL>>,
+    /// Paper size and orientation, from Page Setup.
+    page: Retained<NSPrintInfo>,
     running: Cell<bool>,
 }
 
@@ -71,6 +73,7 @@ impl PrintJob {
     pub fn start(
         html: &str,
         destination: Option<Retained<NSURL>>,
+        page: Retained<NSPrintInfo>,
         window: Retained<NSWindow>,
         mtm: MainThreadMarker,
     ) -> Retained<Self> {
@@ -88,6 +91,7 @@ impl PrintJob {
             web_view,
             window,
             destination,
+            page,
             running: Cell::new(true),
         });
         // SAFETY: plain NSObject initializer.
@@ -107,7 +111,7 @@ impl PrintJob {
 
     fn print(&self) {
         let ivars = self.ivars();
-        let info = NSPrintInfo::sharedPrintInfo().copy();
+        let info = ivars.page.copy();
         info.setTopMargin(MARGIN);
         info.setBottomMargin(MARGIN);
         info.setLeftMargin(MARGIN);

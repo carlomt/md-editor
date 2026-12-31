@@ -7,7 +7,7 @@ use objc2_app_kit::{
     NSBackgroundColorAttributeName, NSColor, NSFont, NSFontAttributeName, NSFontManager,
     NSFontTraitMask, NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName,
     NSLinkAttributeName, NSMutableParagraphStyle, NSParagraphStyleAttributeName,
-    NSStrikethroughStyleAttributeName, NSStringDrawing,
+    NSStrikethroughStyleAttributeName, NSStringDrawing, NSUnderlineStyleAttributeName,
 };
 use objc2_foundation::{NSAttributedStringKey, NSMutableDictionary, NSNumber, NSString};
 
@@ -75,6 +75,13 @@ pub fn formatted(style: &Style, size: f64, mtm: MainThreadMarker) -> Retained<At
             set(
                 &attributes,
                 NSStrikethroughStyleAttributeName,
+                &NSNumber::new_isize(1),
+            );
+        }
+        if style.has(flag::UNDERLINE) {
+            set(
+                &attributes,
+                NSUnderlineStyleAttributeName,
                 &NSNumber::new_isize(1),
             );
         }

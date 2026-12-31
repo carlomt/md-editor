@@ -8,8 +8,10 @@ else on screen.
 
 - **Formatted view.** Read and edit the document with its formatting applied.
   Markdown syntax is hidden, and appears only around the caret.
-- **Source view** (⌘U). Shows the plain Markdown source in a monospaced font.
-- **Export** to PDF (⌘E) and HTML (⇧⌘E). The HTML is a single file: local images
+- **Formatting bar** below the title, as in TextEdit: headings, bold, italic,
+  underline, strikethrough, lists, quotes, code and links.
+- **Source view** (⇧⌘T). Shows the plain Markdown source in a monospaced font.
+- **Export** to PDF and HTML, from the File menu. The HTML is a single file: local images
   are embedded in it.
 - **Printing**, find and replace, spell checking, dark mode, adjustable text size.
 - English and Italian interface.
@@ -17,14 +19,28 @@ else on screen.
 The file on disk is never reformatted: the editor always works on the original
 text and only changes how it is displayed.
 
+### Shortcuts
+
+They are the same as in TextEdit, wherever the command exists in both.
+
 | Shortcut | Action |
 |----------|--------|
-| ⌘U | Show or hide the source |
-| ⌘B, ⌘I, ⌥⌘K | Bold, italic, code |
-| ⌘K | Link |
-| ⌥⌘1, ⌥⌘2, ⌥⌘3, ⌥⌘0 | Heading 1–3, body |
+| ⌘B, ⌘I, ⌘U | Bold, italic, underline |
+| ⌘K | Add link |
 | ⌘+, ⌘-, ⌘0 | Text size |
-| ⌘E, ⇧⌘E | Export as PDF, HTML |
+| ⌘F, ⌥⌘F, ⌘G, ⇧⌘G | Find, replace, next, previous |
+| ⌘E, ⌘J, ⌘L | Use selection for find, jump to selection, select line |
+| ⌘:, ⌘; | Spelling |
+| ⇧⌘S, ⌥⇧⌘S, ⇧⌘P, ⌘P | Duplicate, save as, page setup, print |
+| ⇧⌘T | Show or hide the source (rich or plain text in TextEdit) |
+
+Only in MD Editor:
+
+| Shortcut | Action |
+|----------|--------|
+| ⇧⌘X, ⌥⌘K | Strikethrough, code |
+| ⌥⌘1, ⌥⌘2, ⌥⌘3, ⌥⌘0 | Heading 1–3, body |
+| ⌥⌘T | Show or hide the formatting bar |
 
 ## Build
 
@@ -47,6 +63,8 @@ under Privacy & Security.
 
 - In the editor, images appear as their description and tables as monospaced source
   text. Both are rendered in the exported files.
+- Fonts, colors and alignment are missing on purpose: Markdown cannot store them.
+  Underline is saved as an HTML `<u>` tag, which some Markdown viewers ignore.
 - Files must be encoded in UTF-8.
 
 ## Code

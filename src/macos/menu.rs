@@ -1,4 +1,6 @@
 //! The menu bar, in Italian or English depending on the system language.
+//!
+//! Shortcuts follow TextEdit wherever it has the same command.
 
 use objc2::rc::Retained;
 use objc2::runtime::Sel;
@@ -40,6 +42,14 @@ impl Builder {
         item
     }
 
+    /// Adds a second shortcut for an action that is already in a menu.
+    fn shortcut(&self, action: Sel, key: &str, modifiers: NSEventModifierFlags) {
+        let item = self.item("", action, key);
+        item.setKeyEquivalentModifierMask(modifiers);
+        item.setHidden(true);
+        item.setAllowsKeyEquivalentWhenHidden(true);
+    }
+
     fn separator(&self) {
         self.menu.addItem(&NSMenuItem::separatorItem(self.mtm));
     }
@@ -55,6 +65,7 @@ impl Builder {
 pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
     let command = NSEventModifierFlags::Command;
     let option = NSEventModifierFlags::Option;
+    let shift = NSEventModifierFlags::Shift;
     let bar = Builder::new("", mtm);
 
     let m = Builder::new("MD Editor", mtm);
@@ -103,6 +114,13 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
     m.item(tr("Close", "Chiudi"), sel!(performClose:), "w");
     m.item(tr("Save…", "Salva…"), sel!(saveDocument:), "s");
     m.item(tr("Duplicate", "Duplica"), sel!(duplicateDocument:), "S");
+    let save_as = m.item(
+        tr("Save As…", "Salva col nome…"),
+        sel!(saveDocumentAs:),
+        "S",
+    );
+    save_as.setKeyEquivalentModifierMask(command | option | shift);
+    save_as.setAlternate(true);
     m.item(tr("Rename…", "Rinomina…"), sel!(renameDocument:), "");
     m.item(tr("Move To…", "Sposta in…"), sel!(moveDocument:), "");
     m.item(
@@ -114,14 +132,19 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
     m.item(
         tr("Export as PDF…", "Esporta come PDF…"),
         sel!(exportPDF:),
-        "e",
+        "",
     );
     m.item(
         tr("Export as HTML…", "Esporta come HTML…"),
         sel!(exportHTML:),
-        "E",
+        "",
     );
     m.separator();
+    m.item(
+        tr("Page Setup…", "Formato di Stampa…"),
+        sel!(runPageLayout:),
+        "P",
+    );
     m.item(tr("Print…", "Stampa…"), sel!(printDocument:), "p");
     bar.submenu(&m);
 
@@ -132,32 +155,62 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
     m.item(tr("Cut", "Taglia"), sel!(cut:), "x");
     m.item(tr("Copy", "Copia"), sel!(copy:), "c");
     m.item(tr("Paste", "Incolla"), sel!(paste:), "v");
+    m.item(
+        tr("Paste and Match Style", "Incolla e adatta stile"),
+        sel!(pasteAsPlainText:),
+        "V",
+    )
+    .setKeyEquivalentModifierMask(command | option | shift);
     m.item(tr("Select All", "Seleziona tutto"), sel!(selectAll:), "a");
+    m.separator();
+    m.item(tr("Add Link", "Aggiungi link"), sel!(insertLink:), "k");
     m.separator();
     let find = Builder::new(tr("Find", "Cerca"), mtm);
     // The tags are NSTextFinderAction values.
     for (title, key, tag) in [
         (tr("Find…", "Cerca…"), "f", 1),
+        (tr("Find and Replace…", "Trova e sostituisci…"), "f", 12),
         (tr("Find Next", "Trova successivo"), "g", 2),
         (tr("Find Previous", "Trova precedente"), "G", 3),
         (
             tr("Use Selection for Find", "Usa selezione per la ricerca"),
-            "",
+            "e",
             7,
         ),
     ] {
-        find.item(title, sel!(performTextFinderAction:), key)
-            .setTag(tag);
+        let item = find.item(title, sel!(performTextFinderAction:), key);
+        item.setTag(tag);
+        if tag == 12 {
+            item.setKeyEquivalentModifierMask(command | option);
+        }
     }
-    let replace = find.item(
-        tr("Find and Replace…", "Trova e sostituisci…"),
-        sel!(performTextFinderAction:),
-        "f",
+    find.item(
+        tr("Jump to Selection", "Vai alla selezione"),
+        sel!(centerSelectionInVisibleArea:),
+        "j",
     );
-    replace.setKeyEquivalentModifierMask(command | option);
-    replace.setTag(12);
+    find.item(
+        tr("Select Line…", "Seleziona riga…"),
+        sel!(askForLine:),
+        "l",
+    );
     m.submenu(&find);
-    m.item(
+    let spelling = Builder::new(tr("Spelling", "Ortografia"), mtm);
+    spelling.item(
+        tr(
+            "Show Spelling and Grammar",
+            "Mostra ortografia e grammatica",
+        ),
+        sel!(showGuessPanel:),
+        ":",
+    );
+    spelling.item(
+        tr("Check Document Now", "Controlla documento adesso"),
+        sel!(checkSpelling:),
+        ";",
+    );
+    spelling.separator();
+    spelling.item(
         tr(
             "Check Spelling While Typing",
             "Controllo ortografia durante la scrittura",
@@ -165,14 +218,24 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
         sel!(toggleContinuousSpellChecking:),
         "",
     );
+    m.submenu(&spelling);
     bar.submenu(&m);
 
     let m = Builder::new(tr("Format", "Formato"), mtm);
-    m.item(tr("Bold", "Grassetto"), sel!(toggleBold:), "b");
-    m.item(tr("Italic", "Corsivo"), sel!(toggleItalic:), "i");
-    m.item(tr("Code", "Codice"), sel!(toggleCode:), "k")
+    m.item(tr("Bold", "Grassetto"), sel!(mdeToggleBold:), "b");
+    m.item(tr("Italic", "Corsivo"), sel!(mdeToggleItalic:), "i");
+    m.item(
+        tr("Underline", "Sottolineato"),
+        sel!(mdeToggleUnderline:),
+        "u",
+    );
+    m.item(
+        tr("Strikethrough", "Barrato"),
+        sel!(mdeToggleStrikethrough:),
+        "X",
+    );
+    m.item(tr("Code", "Codice"), sel!(mdeToggleCode:), "k")
         .setKeyEquivalentModifierMask(command | option);
-    m.item(tr("Link", "Link"), sel!(insertLink:), "k");
     m.separator();
     for (title, key, level) in [
         (tr("Heading 1", "Titolo 1"), "1", 1),
@@ -184,18 +247,48 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
         item.setTag(level);
         item.setKeyEquivalentModifierMask(command | option);
     }
+    m.separator();
+    for (title, action) in [
+        (
+            tr("Bulleted List", "Elenco puntato"),
+            sel!(mdeToggleBulletList:),
+        ),
+        (
+            tr("Numbered List", "Elenco numerato"),
+            sel!(mdeToggleNumberedList:),
+        ),
+        (
+            tr("Task List", "Elenco di attività"),
+            sel!(mdeToggleTaskList:),
+        ),
+        (tr("Quote", "Citazione"), sel!(mdeToggleQuote:)),
+    ] {
+        m.item(title, action, "");
+    }
+    m.separator();
+    // TextEdit has Make Plain Text here, with the same shortcut.
+    m.item(
+        tr("Show Markdown Source", "Mostra sorgente Markdown"),
+        sel!(mdeToggleSource:),
+        "T",
+    );
     bar.submenu(&m);
 
     let m = Builder::new(tr("View", "Vista"), mtm);
+    // The document changes the title when the bar is hidden.
     m.item(
-        tr("Show Markdown Source", "Mostra sorgente Markdown"),
-        sel!(toggleSource:),
-        "u",
-    );
+        tr("Hide Toolbar", "Nascondi barra strumenti"),
+        sel!(mdeToggleFormatBar:),
+        "t",
+    )
+    .setKeyEquivalentModifierMask(command | option);
     m.separator();
     m.item(tr("Actual Size", "Dimensione reale"), sel!(zoomReset:), "0");
     m.item(tr("Zoom In", "Ingrandisci"), sel!(zoomIn:), "+");
     m.item(tr("Zoom Out", "Riduci"), sel!(zoomOut:), "-");
+    // TextEdit uses these for zooming, and the ones above for the font size.
+    m.shortcut(sel!(zoomIn:), ".", command | shift);
+    m.shortcut(sel!(zoomOut:), ",", command | shift);
     m.separator();
     m.item(
         tr("Enter Full Screen", "Attiva modalità a tutto schermo"),
