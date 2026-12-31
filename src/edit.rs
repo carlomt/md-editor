@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use crate::markdown::Enclosing;
+use crate::markdown::Span;
 
 /// Replace `range` with `text`, then select `selection`.
 #[derive(Debug, PartialEq, Eq)]
@@ -44,9 +44,8 @@ pub fn toggle_inline(text: &[u16], sel: Range<usize>, open: &str, close: &str) -
 }
 
 /// Removes the markers at the ends of an element, keeping the selection.
-pub fn unwrap(text: &[u16], sel: Range<usize>, element: &Enclosing) -> Edit {
-    let Enclosing { range, open, close } = element;
-    let inner = range.start + open..range.end - close;
+pub fn unwrap(text: &[u16], sel: Range<usize>, element: &Span) -> Edit {
+    let (range, open, inner) = (&element.range, element.open, element.inner());
     let shift = |at: usize| at.clamp(inner.start, inner.end) - open;
     Edit {
         range: range.clone(),
@@ -238,8 +237,11 @@ pub fn continue_list(text: &[u16], sel: Range<usize>) -> Option<Edit> {
         .map_or(0, |i| i + 1);
     let head = String::from_utf16_lossy(&text[start..sel.start]);
     let line = Line::new(&head);
-    let (kind, marker) = line.marker?;
     let ends = text.get(sel.end).is_none_or(|&u| u == newline);
+    if line.marker.is_none() && line.indent.contains('>') {
+        return Some(continue_quote(sel, start, &line, ends));
+    }
+    let (kind, marker) = line.marker?;
     if line.content.is_empty() && ends {
         let indent = line.indent.encode_utf16().count();
         let caret = start + indent;
@@ -267,6 +269,60 @@ pub fn continue_list(text: &[u16], sel: Range<usize>) -> Option<Edit> {
     })
 }
 
+fn continue_quote(sel: Range<usize>, start: usize, line: &Line, ends: bool) -> Edit {
+    if line.content.is_empty() && ends {
+        let level = line.indent.rfind('>').unwrap_or(0);
+        let caret = start + level;
+        return Edit {
+            range: caret..sel.end,
+            text: Vec::new(),
+            selection: caret..caret,
+        };
+    }
+    let new: Vec<u16> = format!("\n{}", line.indent).encode_utf16().collect();
+    let caret = sel.start + new.len();
+    Edit {
+        range: sel,
+        text: new,
+        selection: caret..caret,
+    }
+}
+
+/// Nests a list item under the previous one, or moves it back out.
+pub fn indent_item(text: &[u16], sel: Range<usize>, deeper: bool) -> Option<Edit> {
+    let newline = u16::from(b'\n');
+    let start = text[..sel.start]
+        .iter()
+        .rposition(|&u| u == newline)
+        .map_or(0, |i| i + 1);
+    let end = text[start..]
+        .iter()
+        .position(|&u| u == newline)
+        .map_or(text.len(), |i| start + i);
+    let whole = String::from_utf16_lossy(&text[start..end]);
+    let line = Line::new(&whole);
+    let (kind, marker) = line.marker?;
+    let width = match kind {
+        Block::Number => marker.len(),
+        _ => 2,
+    };
+    // Spaces after the last quote mark.
+    let quote = line.indent.rfind('>').map_or(0, |i| i + 1);
+    let blanks = line.indent.len() - quote;
+    let at = start + line.indent.len();
+    let (range, new) = if deeper {
+        (at..at, " ".repeat(width))
+    } else {
+        (at - width.min(blanks)..at, String::new())
+    };
+    let shift = |i: usize| (i + new.len()).saturating_sub(range.len()).max(start);
+    Some(Edit {
+        selection: shift(sel.start)..shift(sel.end),
+        text: new.encode_utf16().collect(),
+        range,
+    })
+}
+
 /// Range of a line, counted from 1, without its line break.
 pub fn line_range(text: &[u16], number: usize) -> Option<Range<usize>> {
     let mut start = 0;
@@ -282,7 +338,7 @@ pub fn line_range(text: &[u16], number: usize) -> Option<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::markdown::{Document, flag};
+    use crate::markdown::{Document, Kind};
 
     /// Runs a command on text where `|` marks the selection ends.
     fn run(input: &str, f: impl Fn(&[u16], Range<usize>) -> Edit) -> String {
@@ -322,7 +378,7 @@ mod tests {
         let f = |s: &str| {
             run(s, |t, r| {
                 let doc = Document::parse(&String::from_utf16(t).unwrap());
-                unwrap(t, r.clone(), &doc.enclosing(flag::BOLD, &r).unwrap())
+                unwrap(t, r.clone(), doc.enclosing(Kind::Bold, &r).unwrap())
             })
         };
         assert_eq!(f("a **b|c** d"), "a b||c d");
@@ -366,9 +422,21 @@ mod tests {
         assert_eq!(f("- [x] a|").unwrap(), "- [x] a\n- [ ] ||");
         assert_eq!(f("> - a|").unwrap(), "> - a\n> - ||");
         assert_eq!(f("- a\n- |").unwrap(), "- a\n||");
+        assert_eq!(f("> a|b").unwrap(), "> a\n> ||b");
+        assert_eq!(f("> a\n> |").unwrap(), "> a\n||");
         assert_eq!(f("a|"), None);
         assert_eq!(f("|- a"), None);
         assert_eq!(f("**a**|"), None);
+    }
+
+    #[test]
+    fn list_items_move_in_and_out() {
+        let f = |s: &str, deeper| run(s, move |t, r| indent_item(t, r, deeper).unwrap());
+        assert_eq!(f("- a\n- b|", true), "- a\n  - b||");
+        assert_eq!(f("  - b|", false), "- b||");
+        assert_eq!(f("- b|", false), "- b||");
+        assert_eq!(f("1. b|", true), "   1. b||");
+        assert_eq!(indent_item(&[97], 0..0, true), None);
     }
 
     #[test]

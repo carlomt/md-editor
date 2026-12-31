@@ -6,10 +6,11 @@ use objc2::{MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSBezelStyle, NSButton, NSButtonType, NSControlSize,
     NSControlStateValueOff, NSControlStateValueOn, NSFont, NSImage, NSLayoutAttribute,
-    NSLayoutConstraintOrientation, NSPopUpButton, NSStackView, NSStackViewGravity,
-    NSTitlebarAccessoryViewController, NSUserInterfaceLayoutOrientation, NSView, NSWindow,
+    NSLayoutConstraintOrientation, NSPopUpButton, NSSegmentSwitchTracking, NSSegmentedControl,
+    NSStackView, NSStackViewGravity, NSTitlebarAccessoryViewController,
+    NSUserInterfaceLayoutOrientation, NSView, NSWindow,
 };
-use objc2_foundation::{NSEdgeInsets, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSArray, NSEdgeInsets, NSPoint, NSRect, NSSize, NSString};
 
 use super::menu::tr;
 use crate::edit::Block;
@@ -36,6 +37,7 @@ type Toggle = (Retained<NSButton>, fn(&State) -> bool);
 pub struct FormatBar {
     controller: Retained<NSTitlebarAccessoryViewController>,
     heading: Retained<NSPopUpButton>,
+    views: Retained<NSSegmentedControl>,
     toggles: Vec<Toggle>,
 }
 
@@ -167,6 +169,13 @@ impl FormatBar {
         );
         let link = button("link", tr("Link (⌘K)", "Link (⌘K)"), sel!(insertLink:), mtm);
         stack.addView_inGravity(&link, NSStackViewGravity::Leading);
+        let table = button(
+            "tablecells",
+            tr("Insert table", "Inserisci tabella"),
+            sel!(mdeInsertTable:),
+            mtm,
+        );
+        stack.addView_inGravity(&table, NSStackViewGravity::Leading);
 
         for (symbol, title, action) in [
             (
@@ -183,18 +192,25 @@ impl FormatBar {
             let button = button(symbol, title, action, mtm);
             stack.addView_inGravity(&button, NSStackViewGravity::Trailing);
         }
-        let source = button(
-            "number",
-            tr(
-                "Show Markdown source (⇧⌘T)",
-                "Mostra sorgente Markdown (⇧⌘T)",
-            ),
-            sel!(mdeToggleSource:),
-            mtm,
-        );
-        source.setButtonType(NSButtonType::PushOnPushOff);
-        stack.addView_inGravity(&source, NSStackViewGravity::Trailing);
-        toggles.push((source, |s| s.source));
+        // SAFETY: the action takes the sender.
+        let views = unsafe {
+            NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
+                &NSArray::from_retained_slice(&[
+                    NSString::from_str(tr("Formatted", "Formattato")),
+                    NSString::from_str(tr("Source", "Sorgente")),
+                ]),
+                NSSegmentSwitchTracking::SelectOne,
+                None,
+                Some(sel!(mdeChooseView:)),
+                mtm,
+            )
+        };
+        views.setRefusesFirstResponder(true);
+        views.setToolTip(Some(&NSString::from_str(tr(
+            "Switch between formatted text and Markdown source (⇧⌘T)",
+            "Passa dal testo formattato al sorgente Markdown e viceversa (⇧⌘T)",
+        ))));
+        stack.addView_inGravity(&views, NSStackViewGravity::Trailing);
 
         let container = NSView::initWithFrame(NSView::alloc(mtm), frame);
         container.addSubview(&stack);
@@ -206,12 +222,14 @@ impl FormatBar {
         FormatBar {
             controller,
             heading,
+            views,
             toggles,
         }
     }
 
     pub fn update(&self, state: &State) {
         self.heading.selectItemWithTag(state.heading.into());
+        self.views.setSelectedSegment(state.source.into());
         for (button, is_on) in &self.toggles {
             button.setState(if is_on(state) {
                 NSControlStateValueOn

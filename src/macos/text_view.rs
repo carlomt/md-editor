@@ -1,20 +1,39 @@
 //! An `NSTextView` that also draws bullets, checkboxes, rules and blocks.
 
-use std::cell::RefCell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::ops::Range;
 use std::ptr;
 
 use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSBezierPath, NSColor, NSEvent, NSEventModifierFlags, NSLayoutManager, NSLineCapStyle,
-    NSTextContainer, NSTextStorage, NSTextView,
+    NSBezierPath, NSColor, NSEvent, NSLayoutManager, NSLineCapStyle, NSPasteboard,
+    NSPasteboardTypeString, NSTextContainer, NSTextStorage, NSTextView,
 };
-use objc2_foundation::{NSPoint, NSRange, NSRect, NSSize};
+use objc2_foundation::{NSPoint, NSRange, NSRect, NSSize, NSString};
 
 use super::table_view::PlacedTable;
 use super::theme;
 use crate::markdown::Decoration;
+
+/// What was clicked, other than text.
+pub enum Click {
+    /// Table, row and column.
+    Cell(usize, usize, usize),
+    /// Offset of the `[` of a checkbox.
+    Checkbox(usize),
+}
+
+/// What the view asks of the document that owns it.
+pub trait Owner {
+    /// Any click in the view. Returns whether it has been dealt with.
+    fn clicked(&self, view: &EditorView, click: Option<Click>, event: &NSEvent) -> bool;
+    /// Markdown for the pasteboard, or `None` to copy the text as it is.
+    fn copied(&self, view: &EditorView) -> Option<String>;
+    /// Returns whether the search has been passed to another view.
+    fn find(&self, view: &EditorView, sender: Option<&AnyObject>) -> bool;
+}
 
 pub type Decorations = Vec<(Range<usize>, Decoration)>;
 
@@ -23,6 +42,10 @@ pub struct Ivars {
     storage: Retained<NSTextStorage>,
     decorations: RefCell<Decorations>,
     tables: RefCell<Vec<PlacedTable>>,
+    /// Table, row and column covered by the editor of a cell.
+    edited: Cell<Option<(usize, usize, usize)>>,
+    composing: Cell<bool>,
+    owner: OnceCell<Box<dyn Owner>>,
 }
 
 define_class!(
@@ -42,21 +65,52 @@ define_class!(
             self.draw_tables(rect);
         }
 
-        /// A click on a drawn table goes to the source of that cell.
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             let point = self.convertPoint_fromView(event.locationInWindow(), None);
-            let extend = event.modifierFlags().contains(NSEventModifierFlags::Shift);
-            match self.table_cell_at(point) {
-                Some(at) if !extend => {
-                    if let Some(window) = self.window() {
-                        window.makeFirstResponder(Some(self));
-                    }
-                    let caret = NSRange::new(at, 0);
-                    self.setSelectedRange(caret);
-                    self.scrollRangeToVisible(caret);
-                }
-                _ => unsafe { msg_send![super(self), mouseDown: event] },
+            let click = self.click_at(point);
+            let owner = self.ivars().owner.get();
+            if !owner.is_some_and(|o| o.clicked(self, click, event)) {
+                unsafe { msg_send![super(self), mouseDown: event] }
+            }
+        }
+
+        #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
+        fn set_marked_text(&self, text: &AnyObject, selected: NSRange, replaced: NSRange) {
+            self.ivars().composing.set(true);
+            unsafe {
+                msg_send![
+                    super(self),
+                    setMarkedText: text,
+                    selectedRange: selected,
+                    replacementRange: replaced
+                ]
+            }
+            self.ivars().composing.set(false);
+        }
+
+        #[unsafe(method(copy:))]
+        fn copy_text(&self, sender: Option<&AnyObject>) {
+            if !self.copy_markdown() {
+                unsafe { msg_send![super(self), copy: sender] }
+            }
+        }
+
+        #[unsafe(method(cut:))]
+        fn cut_text(&self, sender: Option<&AnyObject>) {
+            if self.copy_markdown() {
+                // SAFETY: the sender may be null.
+                unsafe { self.delete(sender) };
+            } else {
+                unsafe { msg_send![super(self), cut: sender] }
+            }
+        }
+
+        #[unsafe(method(performTextFinderAction:))]
+        fn text_finder_action(&self, sender: Option<&AnyObject>) {
+            let owner = self.ivars().owner.get();
+            if !owner.is_some_and(|o| o.find(self, sender)) {
+                unsafe { msg_send![super(self), performTextFinderAction: sender] }
             }
         }
     }
@@ -80,6 +134,9 @@ impl EditorView {
             storage,
             decorations: RefCell::default(),
             tables: RefCell::default(),
+            edited: Cell::default(),
+            composing: Cell::default(),
+            owner: OnceCell::new(),
         });
         // SAFETY: this is the designated initializer of NSTextView.
         unsafe { msg_send![super(this), initWithFrame: frame, textContainer: &*container] }
@@ -92,6 +149,104 @@ impl EditorView {
     pub fn set_decorations(&self, decorations: Decorations) {
         self.ivars().decorations.replace(decorations);
         self.setNeedsDisplay(true);
+    }
+
+    /// Whether an input method is changing the text.
+    pub fn is_composing(&self) -> bool {
+        self.ivars().composing.get()
+    }
+
+    pub fn set_owner(&self, owner: Box<dyn Owner>) {
+        let _ = self.ivars().owner.set(owner);
+    }
+
+    /// Marks the cell that another view covers.
+    pub fn set_edited(&self, cell: Option<(usize, usize, usize)>) {
+        self.ivars().edited.set(cell);
+        self.setNeedsDisplay(true);
+    }
+
+    /// Where the text of a cell is, in the coordinates of this view.
+    pub fn cell_area(&self, table: usize, row: usize, column: usize) -> Option<NSRect> {
+        let tables = self.ivars().tables.borrow();
+        let table = tables.get(table)?;
+        let corner = self.table_corner(table)?;
+        table.layout.text_area(corner, row, column)
+    }
+
+    fn copy_markdown(&self) -> bool {
+        let owner = self.ivars().owner.get();
+        let Some(text) = owner.and_then(|o| o.copied(self)) else {
+            return false;
+        };
+        let pasteboard = NSPasteboard::generalPasteboard();
+        pasteboard.clearContents();
+        // SAFETY: the static is a valid AppKit constant.
+        pasteboard.setString_forType(&NSString::from_str(&text), unsafe {
+            NSPasteboardTypeString
+        })
+    }
+
+    fn click_at(&self, point: NSPoint) -> Option<Click> {
+        let tables = self.ivars().tables.borrow();
+        for (i, table) in tables.iter().enumerate() {
+            if let Some(corner) = self.table_corner(table)
+                && let Some((row, column)) = table.layout.cell_at(corner, point)
+            {
+                return Some(Click::Cell(i, row, column));
+            }
+        }
+        drop(tables);
+        // SAFETY: called on the main thread.
+        let (layout, container) = unsafe { (self.layoutManager()?, self.textContainer()?) };
+        let origin = self.textContainerOrigin();
+        let decorations = self.ivars().decorations.borrow();
+        let hit = decorations.iter().find(|(range, kind)| {
+            if !matches!(kind, Decoration::Checkbox(_)) || range.end > self.storage().length() {
+                return false;
+            }
+            // SAFETY: the range was just checked and the out pointer may be null.
+            let glyphs = unsafe {
+                layout.glyphRangeForCharacterRange_actualCharacterRange(
+                    NSRange::from(range.clone()),
+                    ptr::null_mut(),
+                )
+            };
+            let area = layout.boundingRectForGlyphRange_inTextContainer(glyphs, &container);
+            let (x, y) = (point.x - origin.x, point.y - origin.y);
+            area.origin.x <= x
+                && x < area.origin.x + area.size.width
+                && area.origin.y <= y
+                && y < area.origin.y + area.size.height
+        });
+        hit.map(|(range, _)| Click::Checkbox(range.start))
+    }
+
+    /// Whether the caret is on the first or on the last line on screen.
+    pub fn caret_edges(&self) -> (bool, bool) {
+        // SAFETY: called on the main thread.
+        let parts = unsafe { (self.layoutManager(), self.textContainer()) };
+        let (Some(layout), Some(container)) = parts else {
+            return (true, true);
+        };
+        let (caret, length) = (self.selectedRange().location, self.storage().length());
+        if length == 0 {
+            return (true, true);
+        }
+        layout.ensureLayoutForTextContainer(&container);
+        let bottom = layout.usedRectForTextContainer(&container).size.height;
+        let extra = layout.extraLineFragmentRect();
+        let line = if caret >= length && extra.size.height > 0.0 {
+            extra
+        } else {
+            let glyph = layout.glyphIndexForCharacterAtIndex(caret.min(length - 1));
+            // SAFETY: the glyph exists and the out pointer may be null.
+            unsafe { layout.lineFragmentRectForGlyphAtIndex_effectiveRange(glyph, ptr::null_mut()) }
+        };
+        (
+            line.origin.y < 1.0,
+            line.origin.y + line.size.height > bottom - 1.0,
+        )
     }
 
     pub fn set_tables(&self, tables: Vec<PlacedTable>) {
@@ -129,25 +284,22 @@ impl EditorView {
     }
 
     fn draw_tables(&self, dirty: NSRect) {
-        for table in self.ivars().tables.borrow().iter() {
+        let selection = self.selectedRange();
+        let selected = selection.location..selection.location + selection.length;
+        for (i, table) in self.ivars().tables.borrow().iter().enumerate() {
             let Some(corner) = self.table_corner(table) else {
                 continue;
             };
             let bottom = corner.y + f64::from(table.layout.space());
             if bottom >= dirty.origin.y && corner.y <= dirty.origin.y + dirty.size.height {
-                table.layout.draw(corner, dirty);
+                let edited = self.ivars().edited.get();
+                let edited = edited.filter(|e| e.0 == i).map(|e| (e.1, e.2));
+                let found = (!selected.is_empty())
+                    .then(|| table.cell_with(&selected))
+                    .flatten();
+                table.layout.draw(corner, dirty, edited, found);
             }
         }
-    }
-
-    /// Source position to edit after a click, if there is a table there.
-    fn table_cell_at(&self, point: NSPoint) -> Option<usize> {
-        self.ivars().tables.borrow().iter().find_map(|table| {
-            let corner = self.table_corner(table)?;
-            let (row, column) = table.layout.cell_at(corner, point)?;
-            let cell = table.cells.get(row)?.get(column)?;
-            Some(cell.end)
-        })
     }
 
     fn draw_decorations(&self, dirty: NSRect) {

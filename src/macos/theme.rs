@@ -168,13 +168,6 @@ fn paragraph_style(p: &Paragraph, size: f64) -> Retained<NSMutableParagraphStyle
         style.setMaximumLineHeight(p.space.into());
         return style;
     }
-    if p.table {
-        // Makes it clear where each row begins when long rows wrap.
-        style.setLineHeightMultiple(LINE_HEIGHT);
-        style.setFirstLineHeadIndent(indent);
-        style.setHeadIndent(indent + LIST_INDENT);
-        return style;
-    }
     style.setLineHeightMultiple(LINE_HEIGHT);
     style.setHeadIndent(indent);
     style.setFirstLineHeadIndent((indent - marker).max(0.0));

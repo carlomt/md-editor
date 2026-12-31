@@ -1,17 +1,23 @@
 //! The AppKit side of the application.
 
 mod document;
+mod editing;
 mod format_bar;
 mod menu;
 mod print;
+mod settings;
 mod table_view;
 mod text_view;
 mod theme;
 
+use std::cell::OnceCell;
+
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
-use objc2::{ClassType, MainThreadMarker, MainThreadOnly, define_class, msg_send};
-use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate};
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSPopUpButton, NSWindow,
+};
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol};
 
 const INFO_PLIST_FILE: &[u8] = include_bytes!("../../resources/Info.plist");
@@ -27,7 +33,22 @@ define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "MDEAppDelegate"]
+    #[ivars = OnceCell<Retained<NSWindow>>]
     struct AppDelegate;
+
+    impl AppDelegate {
+        #[unsafe(method(mdeShowSettings:))]
+        fn show_settings(&self, _sender: Option<&AnyObject>) {
+            let window = self.ivars().get_or_init(|| settings::window(self.mtm()));
+            window.makeKeyAndOrderFront(None);
+        }
+
+        #[unsafe(method(mdeChooseAppearance:))]
+        fn choose_appearance(&self, sender: &NSPopUpButton) {
+            let app = NSApplication::sharedApplication(self.mtm());
+            settings::set_appearance(sender.indexOfSelectedItem(), &app);
+        }
+    }
 
     unsafe impl NSObjectProtocol for AppDelegate {}
 
@@ -47,7 +68,7 @@ define_class!(
 
 impl AppDelegate {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(());
+        let this = Self::alloc(mtm).set_ivars(OnceCell::new());
         // SAFETY: plain NSObject initializer.
         unsafe { msg_send![super(this), init] }
     }
@@ -63,6 +84,7 @@ pub fn run() {
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
     let delegate = AppDelegate::new(mtm);
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    settings::apply_appearance(&app);
     menu::install(&app, mtm);
     app.run();
 }

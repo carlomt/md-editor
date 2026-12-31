@@ -5,6 +5,7 @@ mod edit;
 mod export;
 mod markdown;
 mod table;
+mod wysiwyg;
 
 #[cfg(target_os = "macos")]
 mod macos;

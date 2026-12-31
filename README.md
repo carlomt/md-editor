@@ -6,19 +6,29 @@ else on screen.
 
 ## Features
 
-- **Formatted view.** Read and edit the document with its formatting applied.
-  Markdown syntax is hidden, and appears only around the caret. Tables are drawn
-  as such; click a cell to edit its source.
+- **Formatted view.** Read and edit the document as it will look: Markdown syntax
+  never appears. Bold, headings, lists and links are edited as in a word
+  processor, and tables cell by cell.
 - **Formatting bar** below the title, as in TextEdit: headings, bold, italic,
-  underline, strikethrough, lists, quotes, code and links.
-- **Source view** (⇧⌘T). Shows the plain Markdown source in a monospaced font.
+  underline, strikethrough, lists, quotes, code, links and tables.
+- **Source view**, from the button at the end of the bar or with ⇧⌘T. Shows the plain Markdown source in a monospaced font.
 - **Export** to PDF and HTML, from the File menu. The HTML is a single file: local images
   are embedded in it.
-- **Printing**, find and replace, spell checking, dark mode, adjustable text size.
+- **Printing**, find and replace, spell checking, adjustable text size.
+- **Light or dark appearance**, or the one of the system, in the settings (⌘,).
 - English and Italian interface.
 
 The file on disk is never reformatted: the editor always works on the original
 text and only changes how it is displayed.
+
+Markdown can still be typed: `**`, `# ` or `- ` turn into formatting as soon as
+they are complete.
+
+### Tables
+
+Click a cell to edit it. Tab and Shift-Tab move between cells, and Tab in the last
+one adds a row; Return goes to the row below and ⌥Return breaks the line. Rows
+and columns are added and deleted from Format > Table.
 
 ### Shortcuts
 
@@ -64,7 +74,9 @@ under Privacy & Security.
 
 - In the editor, images appear as their description. They are rendered in the
   exported files.
-- Links inside tables open from the source, not from the drawn table.
+- Text found with ⌘F inside a table is shown by highlighting its cell.
+- Some overlaps of styles in the middle of a word cannot be written in Markdown.
+  In that case the style is applied to the whole word.
 - Fonts, colors and alignment are missing on purpose: Markdown cannot store them.
   Underline is saved as an HTML `<u>` tag, which some Markdown viewers ignore.
 - Files must be encoded in UTF-8.
@@ -75,7 +87,8 @@ under Privacy & Security.
 |------|----------|
 | `src/markdown.rs` | Parsing, and which style each character has |
 | `src/edit.rs` | Formatting commands |
-| `src/table.rs` | Column widths of tables |
+| `src/wysiwyg.rs` | Editing around the hidden syntax |
+| `src/table.rs` | Contents, structure and column widths of tables |
 | `src/export.rs`, `src/export.css` | HTML export |
 | `src/macos/` | AppKit interface, printing and PDF export |
 

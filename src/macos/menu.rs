@@ -75,6 +75,12 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
         "",
     );
     m.separator();
+    m.item(
+        tr("Settings…", "Impostazioni…"),
+        sel!(mdeShowSettings:),
+        ",",
+    );
+    m.separator();
     let services = Builder::new(tr("Services", "Servizi"), mtm);
     m.submenu(&services);
     app.setServicesMenu(Some(&services.menu));
@@ -102,14 +108,7 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
     let m = Builder::new(tr("File", "File"), mtm);
     m.item(tr("New", "Nuovo"), sel!(newDocument:), "n");
     m.item(tr("Open…", "Apri…"), sel!(openDocument:), "o");
-    // AppKit fills in the menu that contains the clearRecentDocuments: item.
-    let recent = Builder::new(tr("Open Recent", "Apri recenti"), mtm);
-    recent.item(
-        tr("Clear Menu", "Cancella menu"),
-        sel!(clearRecentDocuments:),
-        "",
-    );
-    m.submenu(&recent);
+    // AppKit adds the Open Recent menu here.
     m.separator();
     m.item(tr("Close", "Chiudi"), sel!(performClose:), "w");
     m.item(tr("Save…", "Salva…"), sel!(saveDocument:), "s");
@@ -265,6 +264,28 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
     ] {
         m.item(title, action, "");
     }
+    let table = Builder::new(tr("Table", "Tabella"), mtm);
+    table.item(
+        tr("Insert Table", "Inserisci tabella"),
+        sel!(mdeInsertTable:),
+        "",
+    );
+    table.separator();
+    for (title, action) in [
+        (tr("Add Row Below", "Aggiungi riga sotto"), sel!(mdeAddRow:)),
+        (
+            tr("Add Column After", "Aggiungi colonna dopo"),
+            sel!(mdeAddColumn:),
+        ),
+        (tr("Delete Row", "Elimina riga"), sel!(mdeDeleteRow:)),
+        (
+            tr("Delete Column", "Elimina colonna"),
+            sel!(mdeDeleteColumn:),
+        ),
+    ] {
+        table.item(title, action, "");
+    }
+    m.submenu(&table);
     m.separator();
     // TextEdit has Make Plain Text here, with the same shortcut.
     m.item(

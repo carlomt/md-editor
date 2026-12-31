@@ -2,7 +2,8 @@
 //!
 //! The text shown in the editor is always the unmodified source, so nothing is
 //! ever lost in a conversion. The formatted view only changes how it is drawn:
-//! syntax markers such as `**` are collapsed, unless the caret touches them.
+//! syntax markers such as `**` are collapsed. [`Zone`] says how the caret has to
+//! treat them, and the `wysiwyg` module edits the text around them.
 //!
 //! This module knows nothing about AppKit. Offsets are bytes while parsing and
 //! UTF-16 code units (what AppKit uses) in everything that is public.
@@ -60,8 +61,6 @@ pub struct Paragraph {
     pub list: u8,
     pub marker: ListMarker,
     pub code: bool,
-    /// Source of a table, visible while it is being edited.
-    pub table: bool,
     /// Height of the line in points, if not zero: room for a drawn table.
     pub space: u32,
 }
@@ -114,9 +113,49 @@ enum Hide {
 
 struct Marker {
     range: Range<usize>,
-    /// The marker is shown while the caret is in here (ends included).
-    scope: Range<usize>,
     hide: Hide,
+    /// Whole-line markers are visible while they are being typed, which is the
+    /// only time when the caret is on them.
+    whole_line: bool,
+}
+
+/// How the caret deals with a UTF-16 unit in the formatted view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Zone {
+    #[default]
+    Text,
+    /// Hidden marker inside a line, such as `**`.
+    Inline,
+    /// Start of a line that the caret cannot enter, such as `# ` or `- `.
+    Prefix,
+    /// A line without text of its own, such as a code fence.
+    Line,
+    /// Source of a table, which is edited cell by cell.
+    Table,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    Link,
+    Image,
+    Underline,
+    Strike,
+    Bold,
+    Italic,
+    Code,
+}
+
+impl Kind {
+    pub fn flags(self) -> u16 {
+        match self {
+            Kind::Link => 0,
+            Kind::Image | Kind::Italic => flag::ITALIC,
+            Kind::Underline => flag::UNDERLINE,
+            Kind::Strike => flag::STRIKE,
+            Kind::Bold => flag::BOLD,
+            Kind::Code => flag::MONO | flag::CODE,
+        }
+    }
 }
 
 struct Placed {
@@ -129,6 +168,8 @@ struct Placed {
 pub struct TableCell {
     /// Where the content is in the source, in UTF-16 units.
     pub range: Range<usize>,
+    /// The row ends before this column, so there is no place for the content.
+    pub missing: bool,
     /// The content without Markdown syntax.
     pub pieces: Vec<(String, Style)>,
 }
@@ -155,11 +196,6 @@ impl Table {
             && self.rows.len() == other.rows.len()
             && self.rows.iter().zip(&other.rows).all(same_row)
     }
-
-    /// A table shows its source while the selection is inside of it.
-    pub fn is_edited(&self, selection: Option<&Range<usize>>) -> bool {
-        selection.is_some_and(|s| self.range.start <= s.start && s.end <= self.range.end)
-    }
 }
 
 /// A table while parsing, in byte offsets.
@@ -170,24 +206,35 @@ struct RawTable {
 }
 
 /// An inline element and the length of its opening and closing markers.
-struct Span {
-    range: Range<usize>,
-    flag: u16,
-    open: usize,
-    close: usize,
-}
-
-/// An inline element around the selection, in UTF-16 offsets.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Enclosing {
+///
+/// Markers are ASCII, except for the destination of a link: `Span` has byte
+/// offsets while parsing and UTF-16 ones in [`Document::spans`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Span {
     pub range: Range<usize>,
+    pub kind: Kind,
     pub open: usize,
     pub close: usize,
+}
+
+impl Span {
+    pub fn inner(&self) -> Range<usize> {
+        self.range.start + self.open..self.range.end - self.close
+    }
+}
+
+/// A fenced code block, in UTF-16 offsets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fence {
+    /// The opening line, without the line break.
+    pub open: Range<usize>,
+    pub closed: bool,
 }
 
 /// Parsed text, ready to produce runs for any caret position.
 #[derive(Default)]
 pub struct Document {
+    inline: bool,
     cells: Vec<Cell>,
     markers: Vec<Marker>,
     spans: Vec<Span>,
@@ -201,6 +248,13 @@ pub struct Document {
     /// Byte offsets where lines begin.
     lines: Vec<usize>,
     ends_with_newline: bool,
+    /// Byte ranges of the zones other than `Inline`.
+    marked: Vec<(Range<usize>, Zone)>,
+    zones: Vec<Zone>,
+    prefixes: Vec<Range<usize>>,
+    /// Code blocks and tables, in whole lines.
+    blocks: Vec<Range<usize>>,
+    fences: Vec<Fence>,
 }
 
 struct OpenLink {
@@ -215,7 +269,17 @@ struct OpenHeading {
 
 impl Document {
     pub fn parse(text: &str) -> Self {
+        Self::new(text, false)
+    }
+
+    /// Parses the content of a table cell, where only inline syntax counts.
+    pub fn parse_inline(text: &str) -> Self {
+        Self::new(text, true)
+    }
+
+    fn new(text: &str, inline: bool) -> Self {
         let mut doc = Document {
+            inline,
             cells: vec![Cell::default(); text.len()],
             utf16: utf16_offsets(text),
             lines: std::iter::once(0)
@@ -224,13 +288,68 @@ impl Document {
             ends_with_newline: text.ends_with('\n'),
             ..Default::default()
         };
-        doc.walk(text);
+        doc.walk(text, inline);
         doc.finish_lines(text);
         doc.tables = doc.raw_tables.iter().map(|t| doc.table(text, t)).collect();
+        doc.finish_zones();
         doc
     }
 
-    fn walk(&mut self, text: &str) {
+    /// Parses other text in the same way as this one.
+    pub fn parse_like(&self, text: &str) -> Self {
+        Self::new(text, self.inline)
+    }
+
+    /// Moves everything about zones and spans to UTF-16 offsets.
+    fn finish_zones(&mut self) {
+        let mut zones = vec![Zone::Text; self.utf16[self.cells.len()] as usize];
+        for span in &mut self.spans {
+            let at = |i: usize| self.utf16[i] as usize;
+            let (range, inner) = (span.range.clone(), span.inner());
+            zones[at(range.start)..at(inner.start)].fill(Zone::Inline);
+            zones[at(inner.end)..at(range.end)].fill(Zone::Inline);
+            span.open = at(inner.start) - at(range.start);
+            span.close = at(range.end) - at(inner.end);
+            span.range = at(range.start)..at(range.end);
+        }
+        for raw in &self.raw_tables {
+            let lines = self.line_start(raw.range.start)..self.line_end(raw.range.end);
+            self.marked.push((lines.clone(), Zone::Table));
+            self.blocks.push(lines);
+        }
+        for (range, zone) in std::mem::take(&mut self.marked) {
+            let range = self.to_utf16(&range);
+            zones[range.clone()].fill(zone);
+            if zone == Zone::Prefix {
+                self.prefixes.push(range);
+            }
+        }
+        self.blocks = self.blocks.iter().map(|b| self.to_utf16(b)).collect();
+        self.zones = zones;
+    }
+
+    /// One zone for each UTF-16 unit.
+    pub fn zones(&self) -> &[Zone] {
+        &self.zones
+    }
+
+    pub fn spans(&self) -> &[Span] {
+        &self.spans
+    }
+
+    pub fn prefixes(&self) -> &[Range<usize>] {
+        &self.prefixes
+    }
+
+    pub fn blocks(&self) -> &[Range<usize>] {
+        &self.blocks
+    }
+
+    pub fn fences(&self) -> &[Fence] {
+        &self.fences
+    }
+
+    fn walk(&mut self, text: &str, inline: bool) {
         let bytes = text.as_bytes();
         let mut quote = 0u8;
         let mut lists = 0u8;
@@ -240,7 +359,15 @@ impl Document {
         let mut slugs = Slugs::default();
         let mut underlines: Vec<Range<usize>> = Vec::new();
 
-        for (event, range) in Parser::new_ext(text, options()).into_offset_iter() {
+        let options = if inline {
+            Options::ENABLE_STRIKETHROUGH
+        } else {
+            options()
+        };
+        for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+            if inline && is_block(&event) {
+                continue;
+            }
             // Remember where the visible part of an open link begins and ends.
             if !matches!(event, Event::End(_))
                 && let Some(link) = links.last_mut()
@@ -255,6 +382,8 @@ impl Document {
 
             match event {
                 Event::Start(tag) => match tag {
+                    // A dash below a paragraph is probably a list being typed.
+                    Tag::Heading { .. } if is_single_dash(bytes, &range) => {}
                     Tag::Heading { level, .. } => {
                         self.each_line(text, &range, |cell| cell.paragraph.heading = level as u8);
                         self.heading_markers(bytes, &range);
@@ -264,14 +393,14 @@ impl Document {
                         });
                     }
                     Tag::Strong => {
-                        self.wrap(&range, flag::BOLD, 2, 2);
+                        self.wrap(&range, Kind::Bold, 2, 2);
                     }
                     Tag::Emphasis => {
-                        self.wrap(&range, flag::ITALIC, 1, 1);
+                        self.wrap(&range, Kind::Italic, 1, 1);
                     }
                     Tag::Strikethrough => {
                         let tildes = count(&bytes[range.clone()], b'~').min(2);
-                        self.wrap(&range, flag::STRIKE, tildes, tildes);
+                        self.wrap(&range, Kind::Strike, tildes, tildes);
                     }
                     Tag::Link {
                         dest_url,
@@ -288,7 +417,6 @@ impl Document {
                     }
                     Tag::Image { dest_url, .. } => {
                         self.link(&range, dest_url.to_string());
-                        self.flag(&range, flag::ITALIC);
                         links.push(OpenLink { range, inner: None });
                     }
                     Tag::CodeBlock(kind) => {
@@ -363,16 +491,21 @@ impl Document {
                         if let Some(link) = links.pop()
                             && let Some(inner) = link.inner
                         {
-                            let scope = link.range;
-                            self.hide(scope.start..inner.start, scope.clone());
-                            self.hide(inner.end..scope.end, scope.clone());
+                            let kind = if tag == TagEnd::Link {
+                                Kind::Link
+                            } else {
+                                Kind::Image
+                            };
+                            let open = inner.start - link.range.start;
+                            let close = link.range.end - inner.end;
+                            self.wrap(&link.range, kind, open, close);
                         }
                     }
                     _ => {}
                 },
                 Event::Code(_) => {
                     let ticks = count(&bytes[range.clone()], b'`');
-                    self.wrap(&range, flag::MONO | flag::CODE, ticks, ticks);
+                    self.wrap(&range, Kind::Code, ticks, ticks);
                 }
                 Event::InlineHtml(tag) => {
                     self.flag(&range, flag::MONO | flag::DIM);
@@ -382,16 +515,13 @@ impl Document {
                         && let Some(open) = underlines.pop()
                     {
                         let whole = open.start..range.end;
-                        self.wrap(&whole, flag::UNDERLINE, open.len(), range.len());
+                        self.wrap(&whole, Kind::Underline, open.len(), range.len());
                     }
                 }
                 Event::Rule => {
                     let line = range.start..line_end(bytes, range.start);
-                    self.markers.push(Marker {
-                        range: line.clone(),
-                        scope: line.clone(),
-                        hide: Hide::Blank,
-                    });
+                    self.hide_line(line.clone(), Hide::Blank);
+                    self.zone(line.start..(line.end + 1).min(bytes.len()), Zone::Line);
                     self.decorate(line, Decoration::Rule);
                 }
                 Event::TaskListMarker(done) => {
@@ -400,13 +530,15 @@ impl Document {
                         self.decorations
                             .retain(|d| d.kind != Decoration::Bullet || d.range.start != start);
                         self.markers.retain(|m| m.range != (start..start + 1));
-                        self.hide_always(start..range.start, Hide::Collapse);
+                        self.hide(start..range.start, Hide::Collapse);
                         let line = line_start(bytes, start)..line_end(bytes, start);
                         for cell in &mut self.cells[line] {
                             cell.paragraph.marker = ListMarker::Task;
                         }
                     }
-                    self.hide_always(range.clone(), Hide::Blank);
+                    let blank = usize::from(bytes.get(range.end) == Some(&b' '));
+                    self.zone(range.start..range.end + blank, Zone::Prefix);
+                    self.hide(range.clone(), Hide::Blank);
                     self.decorate(range, Decoration::Checkbox(done));
                 }
                 _ => {}
@@ -443,35 +575,50 @@ impl Document {
         self.decorations.push(Placed { range, kind });
     }
 
-    fn hide(&mut self, range: Range<usize>, scope: Range<usize>) {
-        if !range.is_empty() {
-            self.markers.push(Marker {
-                range,
-                scope,
-                hide: Hide::Collapse,
-            });
-        }
-    }
-
-    fn hide_always(&mut self, range: Range<usize>, hide: Hide) {
-        #[allow(clippy::reversed_empty_ranges)]
-        let never = 1..0;
+    fn hide(&mut self, range: Range<usize>, hide: Hide) {
         self.markers.push(Marker {
             range,
-            scope: never,
             hide,
+            whole_line: false,
         });
     }
 
+    fn hide_line(&mut self, range: Range<usize>, hide: Hide) {
+        self.markers.push(Marker {
+            range,
+            hide,
+            whole_line: true,
+        });
+    }
+
+    fn zone(&mut self, range: Range<usize>, zone: Zone) {
+        if !range.is_empty() {
+            self.marked.push((range, zone));
+        }
+    }
+
+    /// Hides the start of a line. If nothing follows, its last character keeps
+    /// its size, or the line would be flat.
+    fn hide_prefix(&mut self, bytes: &[u8], range: Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        let flat = range.end == bytes.len();
+        let end = range.end - usize::from(flat);
+        self.hide(range.start..end, Hide::Collapse);
+        self.hide(end..range.end, Hide::Blank);
+        self.zone(range, Zone::Prefix);
+    }
+
     /// Styles an inline element and hides the markers at its ends.
-    fn wrap(&mut self, range: &Range<usize>, flag: u16, open: usize, close: usize) {
-        self.flag(range, flag);
+    fn wrap(&mut self, range: &Range<usize>, kind: Kind, open: usize, close: usize) {
+        self.flag(range, kind.flags());
         if range.len() >= open + close {
-            self.hide(range.start..range.start + open, range.clone());
-            self.hide(range.end - close..range.end, range.clone());
+            self.hide(range.start..range.start + open, Hide::Collapse);
+            self.hide(range.end - close..range.end, Hide::Collapse);
             self.spans.push(Span {
                 range: range.clone(),
-                flag,
+                kind,
                 open,
                 close,
             });
@@ -480,30 +627,37 @@ impl Document {
 
     fn heading_markers(&mut self, bytes: &[u8], range: &Range<usize>) {
         let end = trim_newline(bytes, range);
-        let scope = range.start..end;
-        let hashes = count(&bytes[scope.clone()], b'#');
+        let hashes = count(&bytes[range.start..end], b'#');
         if hashes > 0 {
             let blanks = bytes[range.start + hashes..end]
                 .iter()
                 .take_while(|b| matches!(b, b' ' | b'\t'))
                 .count();
-            self.hide(range.start..range.start + hashes + blanks, scope);
+            // Without a space the user is still typing the hashes.
+            if blanks > 0 {
+                self.hide_prefix(bytes, range.start..range.start + hashes + blanks);
+            }
         } else {
             // Setext heading: the last line is the underline.
             let underline = line_start(bytes, end);
             if underline > range.start {
-                self.hide(underline..end, scope);
+                self.hide_line(underline..end, Hide::Collapse);
+                self.zone(underline..(end + 1).min(bytes.len()), Zone::Line);
             }
         }
     }
 
     fn fence_markers(&mut self, bytes: &[u8], range: &Range<usize>) {
         let end = trim_newline(bytes, range);
-        let scope = range.start..end;
         let fence = bytes[range.start];
-        let first = (line_end(bytes, range.start) + 1).min(bytes.len());
-        self.hide(range.start..first, scope.clone());
+        let open = range.start..line_end(bytes, range.start);
+        let first = (open.end + 1).min(bytes.len());
+        self.hide_line(range.start..first, Hide::Collapse);
+        self.zone(range.start..first, Zone::Line);
+        self.blocks
+            .push(line_start(bytes, range.start)..(line_end(bytes, end) + 1).min(bytes.len()));
         let last = line_start(bytes, end);
+        let mut closed = false;
         if last >= first {
             let line = &bytes[last..end];
             let body = line
@@ -511,9 +665,16 @@ impl Document {
                 .position(|b| !matches!(b, b' ' | b'\t' | b'>'))
                 .unwrap_or(line.len());
             if line.get(body) == Some(&fence) && count(&line[body..], fence) >= 3 {
-                self.hide(last + body..(end + 1).min(bytes.len()), scope);
+                let stop = (end + 1).min(bytes.len());
+                self.hide_line(last + body..stop, Hide::Collapse);
+                self.zone(last..stop, Zone::Line);
+                closed = true;
             }
         }
+        self.fences.push(Fence {
+            open: self.to_utf16(&open),
+            closed,
+        });
     }
 
     fn quote_markers(&mut self, bytes: &[u8], range: &Range<usize>) {
@@ -529,10 +690,11 @@ impl Document {
                     if i < stop && bytes[i] == b' ' {
                         i += 1;
                     }
+                    // One zone for each level, to remove them one by one.
+                    self.hide_prefix(bytes, mark..i);
                     mark = i;
                 }
             }
-            self.hide(start..mark, start..stop);
             start = stop + 1;
         }
     }
@@ -547,10 +709,23 @@ impl Document {
             self.flag(&(start..(start + digits + 1).min(bytes.len())), flag::DIM);
             ListMarker::Number(digits as u8 + 2)
         } else {
-            self.hide_always(start..start + 1, Hide::Blank);
+            self.hide(start..start + 1, Hide::Blank);
             self.decorate(start..start + 1, Decoration::Bullet);
             ListMarker::Bullet
         };
+        let length = match marker {
+            ListMarker::Number(n) => n as usize - 1,
+            _ => 1,
+        };
+        let after = start + length;
+        let blanks = bytes[after..line_end(bytes, start)]
+            .iter()
+            .take_while(|b| **b == b' ')
+            .count();
+        // More than four spaces are the content: an indented code block.
+        let blanks = if blanks > 4 { 1 } else { blanks };
+        self.zone(start..after + blanks, Zone::Prefix);
+
         let line = line_start(bytes, start)..(line_end(bytes, start) + 1).min(bytes.len());
         for cell in &mut self.cells[line] {
             // In `- - x` the outer marker decides the alignment.
@@ -584,7 +759,7 @@ impl Document {
                     .iter()
                     .take_while(|b| matches!(b, b' ' | b'\t'))
                     .count();
-                self.hide(start..start + blanks, start..start + blanks);
+                self.hide_prefix(bytes, start..start + blanks);
             }
             start = end + 1;
         }
@@ -638,6 +813,7 @@ impl Document {
             }
             TableCell {
                 range: self.to_utf16(range),
+                missing: range.is_empty() && bytes.get(range.start) != Some(&b'|'),
                 pieces,
             }
         };
@@ -675,25 +851,15 @@ impl Document {
         self.lines.get(next).copied().unwrap_or(self.cells.len())
     }
 
-    fn shown(&self, marker: &Marker, caret: Option<usize>) -> bool {
-        let scope = &marker.scope;
-        scope.start <= scope.end
-            && caret.is_some_and(|c| {
-                self.utf16[scope.start] as usize <= c && c <= self.utf16[scope.end] as usize
-            })
-    }
-
     /// Styled runs covering the whole text.
     ///
-    /// `selection` is where the user is editing, if anywhere: markers around
-    /// the caret stay visible. `heights` has the space to reserve for each
-    /// table that is drawn, rather than shown as source.
-    pub fn runs(&self, selection: Option<&Range<usize>>, heights: &[u32]) -> Vec<Run> {
-        let caret = caret(selection);
+    /// `caret` is where the user is typing, if anywhere. `heights` has the
+    /// space to reserve for each table.
+    pub fn runs(&self, caret: Option<usize>, heights: &[u32]) -> Vec<Run> {
         let mut flags: Vec<u16> = self.cells.iter().map(|c| c.flags).collect();
         for marker in &self.markers {
             let extra = match marker.hide {
-                _ if self.shown(marker, caret) => flag::DIM,
+                _ if marker.whole_line && self.touches(&marker.range, caret) => flag::DIM,
                 Hide::Collapse => flag::COLLAPSED,
                 Hide::Blank => flag::INVISIBLE,
             };
@@ -703,18 +869,10 @@ impl Document {
         }
 
         let mut paragraphs: Vec<Paragraph> = self.cells.iter().map(|c| c.paragraph).collect();
-        for (i, (raw, table)) in self.raw_tables.iter().zip(&self.tables).enumerate() {
+        for (i, raw) in self.raw_tables.iter().enumerate() {
             // From the start of the first line to the end of the last one.
             let first = self.line_start(raw.range.start);
-            let lines = first..self.line_end(raw.range.end);
-            if table.is_edited(selection) {
-                for at in lines {
-                    flags[at] |= flag::MONO;
-                    paragraphs[at].table = true;
-                }
-                continue;
-            }
-            flags[lines.clone()].fill(flag::COLLAPSED);
+            flags[first..self.line_end(raw.range.end)].fill(flag::COLLAPSED);
             let space = heights.get(i).copied().unwrap_or(0);
             for paragraph in &mut paragraphs[first..self.line_end(first)] {
                 paragraph.space = space;
@@ -748,30 +906,32 @@ impl Document {
         runs
     }
 
+    /// Whether the caret is in a byte range, not counting its line break.
+    fn touches(&self, range: &Range<usize>, caret: Option<usize>) -> bool {
+        let end = if self.lines.contains(&range.end) {
+            range.end - 1
+        } else {
+            range.end
+        };
+        let range = self.to_utf16(&(range.start..end));
+        caret.is_some_and(|c| range.start <= c && c <= range.end)
+    }
+
     /// Decorations to draw, with their UTF-16 range.
-    pub fn decorations(&self, selection: Option<&Range<usize>>) -> Vec<(Range<usize>, Decoration)> {
-        let caret = caret(selection);
+    pub fn decorations(&self, caret: Option<usize>) -> Vec<(Range<usize>, Decoration)> {
         self.decorations
             .iter()
+            // A rule is still text while it is being typed.
+            .filter(|d| d.kind != Decoration::Rule || !self.touches(&d.range, caret))
             .map(|d| (self.to_utf16(&d.range), d.kind))
-            .filter(|(range, kind)| {
-                // A rule turns back into `---` while the caret is on it.
-                *kind != Decoration::Rule
-                    || !caret.is_some_and(|c| range.start <= c && c <= range.end)
-            })
             .collect()
     }
 
-    /// The innermost element with style `flag` that contains the selection.
-    pub fn enclosing(&self, flag: u16, sel: &Range<usize>) -> Option<Enclosing> {
+    /// The innermost element of a kind that contains the selection.
+    pub fn enclosing(&self, kind: Kind, sel: &Range<usize>) -> Option<&Span> {
         self.spans
             .iter()
-            .filter(|span| span.flag & flag != 0)
-            .map(|span| Enclosing {
-                range: self.to_utf16(&span.range),
-                open: span.open,
-                close: span.close,
-            })
+            .filter(|span| span.kind == kind)
             .filter(|e| {
                 if sel.is_empty() {
                     e.range.start < sel.start && sel.end < e.range.end
@@ -780,6 +940,12 @@ impl Document {
                 }
             })
             .min_by_key(|e| e.range.len())
+    }
+
+    /// Destination of the link at a UTF-16 position.
+    pub fn url_at(&self, at: usize) -> Option<Rc<str>> {
+        let i = self.utf16.partition_point(|&u| (u as usize) < at);
+        self.link_of(self.cells.get(i)?)
     }
 
     /// Paragraph style of the line that contains a UTF-16 position.
@@ -868,9 +1034,36 @@ fn common_style<'a>(
     }
 }
 
-/// The insertion point, if the selection is one.
-fn caret(selection: Option<&Range<usize>>) -> Option<usize> {
-    selection.filter(|s| s.is_empty()).map(|s| s.start)
+/// Block-level events, which mean nothing inside a table cell.
+fn is_block(event: &Event) -> bool {
+    match event {
+        Event::Start(tag) => matches!(
+            tag,
+            Tag::Heading { .. }
+                | Tag::CodeBlock(_)
+                | Tag::BlockQuote(_)
+                | Tag::List(_)
+                | Tag::Item
+                | Tag::HtmlBlock
+        ),
+        Event::End(tag) => matches!(
+            tag,
+            TagEnd::Heading(_)
+                | TagEnd::CodeBlock
+                | TagEnd::BlockQuote(_)
+                | TagEnd::List(_)
+                | TagEnd::Item
+                | TagEnd::HtmlBlock
+        ),
+        Event::Rule => true,
+        _ => false,
+    }
+}
+
+fn is_single_dash(bytes: &[u8], range: &Range<usize>) -> bool {
+    let end = trim_newline(bytes, range);
+    let last = line_start(bytes, end);
+    last > range.start && bytes[last..end].trim_ascii() == b"-"
 }
 
 fn trim_blanks(bytes: &[u8], mut range: Range<usize>) -> Range<usize> {
@@ -932,7 +1125,7 @@ mod tests {
         let units: Vec<u16> = text.encode_utf16().collect();
         let mut at = 0;
         let mut out = Vec::new();
-        for run in Document::parse(text).runs(caret.map(|c| c..c).as_ref(), &[]) {
+        for run in Document::parse(text).runs(caret, &[]) {
             if !run.style.has(flag::COLLAPSED) {
                 out.extend_from_slice(&units[at..at + run.len]);
             }
@@ -1002,12 +1195,54 @@ mod tests {
     }
 
     #[test]
-    fn caret_reveals_only_what_it_touches() {
-        let text = "**a** and **b**";
-        assert_eq!(visible(text, Some(3)), "**a** and b");
-        assert_eq!(visible(text, Some(7)), "a and b");
-        assert_eq!(visible("# T\nx", Some(2)), "# T\nx");
-        assert_eq!(visible("# T\nx", Some(5)), "T\nx");
+    fn only_lines_being_typed_are_revealed() {
+        assert_eq!(visible("**a** and **b**", Some(3)), "a and b");
+        assert_eq!(visible("# T\nx", Some(2)), "T\nx");
+        assert_eq!(visible("#", Some(1)), "#");
+        assert_eq!(visible("a\n```", Some(5)), "a\n```");
+        assert_eq!(visible("```\nx\n```\n", Some(4)), "x\n");
+        assert_eq!(visible("a\n- ", Some(4)), "a\n- ");
+        assert_eq!(style_of("a\n- ", "a").paragraph.heading, 0);
+    }
+
+    #[test]
+    fn empty_lines_keep_their_height() {
+        assert_eq!(visible("# ", None), " ");
+        assert_eq!(visible("a\n\n> ", None), "a\n\n ");
+        assert_eq!(visible("# \nx", None), "\nx");
+    }
+
+    #[test]
+    fn zones() {
+        let zones = |text: &str| -> String {
+            Document::parse(text)
+                .zones()
+                .iter()
+                .map(|z| match z {
+                    Zone::Text => '.',
+                    Zone::Inline => 'i',
+                    Zone::Prefix => 'p',
+                    Zone::Line => 'l',
+                    Zone::Table => 't',
+                })
+                .collect()
+        };
+        assert_eq!(zones("è **b**\n"), "..ii.ii.");
+        assert_eq!(zones("# [a](é)"), "ppi.iiii");
+        assert_eq!(zones("- [ ] a\n  - b\n"), "pppppp..pppp..");
+        assert_eq!(zones("12. a\n"), "pppp..");
+        assert_eq!(zones("> - a\n"), "pppp..");
+        assert_eq!(zones("```\nx\n```\ny"), "llll..llll.");
+        assert_eq!(zones("a\n\n---\nb"), "...llll.");
+        assert_eq!(zones("|a|\n|-|\n\nb"), "tttttttt..");
+    }
+
+    #[test]
+    fn cells_have_no_blocks() {
+        let doc = Document::parse_inline("# **a**\n- b");
+        assert_eq!(doc.spans().len(), 1);
+        assert!(!doc.zones().contains(&Zone::Prefix));
+        assert_eq!(doc.paragraph_at(0), Paragraph::default());
     }
 
     #[test]
@@ -1057,15 +1292,13 @@ mod tests {
                 .count(),
             1
         );
-        // Edited, with a caret or with a selection inside of the table.
-        assert_eq!(visible("|a|\n|-|\n|b|\n", Some(2)), "|a|\n|-|\n|b|\n");
-        let inside = table.range.start + 1..table.range.end;
-        assert!(
-            doc.runs(Some(&inside), &[90])
-                .iter()
-                .any(|r| r.style.paragraph.table)
+        let missing: Vec<bool> = table.rows[2].iter().map(|c| c.missing).collect();
+        assert_eq!(missing, [false, true]);
+        assert!(!Document::parse("||a|\n|-|-|\n").tables()[0].rows[0][0].missing);
+        assert_eq!(
+            Document::parse("|  |  |\n|--|--|\n|  |  |").tables().len(),
+            1
         );
-        assert!(!table.is_edited(Some(&(0..table.range.end))));
     }
 
     #[test]
@@ -1078,7 +1311,7 @@ mod tests {
     #[test]
     fn state_at_the_caret() {
         let doc = Document::parse("è **ab** c\n\n- [ ] x");
-        let bold = |sel: Range<usize>| doc.enclosing(flag::BOLD, &sel).map(|e| e.range);
+        let bold = |sel: Range<usize>| doc.enclosing(Kind::Bold, &sel).map(|e| e.range.clone());
         assert_eq!(bold(5..5), Some(2..8));
         assert_eq!(bold(4..6), Some(2..8));
         assert_eq!(bold(8..8), None);
@@ -1101,7 +1334,7 @@ mod tests {
     fn rule_is_replaced_until_edited() {
         let doc = Document::parse("a\n\n---\n\nb");
         assert_eq!(doc.decorations(None), [(3..6, Decoration::Rule)]);
-        assert!(doc.decorations(Some(&(4..4))).is_empty());
+        assert!(doc.decorations(Some(4)).is_empty());
     }
 
     #[test]
@@ -1186,7 +1419,7 @@ mod tests {
             text.replace_range(a..b, pieces[rand(pieces.len())]);
             let new_units: Vec<u16> = text.encode_utf16().collect();
             let caret = (rand(2) == 0).then(|| rand(new_units.len() + 1));
-            let new_runs = Document::parse(&text).runs(caret.map(|c| c..c).as_ref(), &[]);
+            let new_runs = Document::parse(&text).runs(caret, &[]);
             let dirty = dirty_range(&units, &runs, &new_units, &new_runs);
             let (old, new) = (expand(&runs), expand(&new_runs));
             assert_eq!(new.len(), new_units.len());

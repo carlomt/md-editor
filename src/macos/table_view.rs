@@ -100,7 +100,16 @@ impl TableLayout {
     }
 
     /// Draws the table in a flipped view.
-    pub fn draw(&self, corner: NSPoint, dirty: NSRect) {
+    ///
+    /// The text of the cell in `edited` is left out, since an editor covers it.
+    /// `found` is a cell to highlight, because the selection is in it.
+    pub fn draw(
+        &self,
+        corner: NSPoint,
+        dirty: NSRect,
+        edited: Option<(usize, usize)>,
+        found: Option<(usize, usize)>,
+    ) {
         let (x, y) = (corner.x, corner.y + MARGIN);
         let width = self.columns[self.columns.len() - 1];
         let height = self.rows[self.rows.len() - 1];
@@ -120,12 +129,24 @@ impl TableLayout {
             NSBezierPath::fillRect(rect(x + column, y, 1.0, height));
         }
 
-        for (cells, edges) in self.cells.iter().zip(self.rows.windows(2)) {
+        if let Some(area) = found.and_then(|(row, column)| self.edges(row, column)) {
+            NSColor::selectedTextBackgroundColor().setFill();
+            NSBezierPath::fillRect(rect(
+                x + area.origin.x + 1.0,
+                y + area.origin.y + 1.0,
+                area.size.width - 1.0,
+                area.size.height - 1.0,
+            ));
+        }
+        for (r, (cells, edges)) in self.cells.iter().zip(self.rows.windows(2)).enumerate() {
             let (top, bottom) = (y + edges[0], y + edges[1]);
             if bottom < dirty.origin.y || top > dirty.origin.y + dirty.size.height {
                 continue;
             }
-            for (cell, edges) in cells.iter().zip(self.columns.windows(2)) {
+            for (c, (cell, edges)) in cells.iter().zip(self.columns.windows(2)).enumerate() {
+                if edited == Some((r, c)) {
+                    continue;
+                }
                 let area = rect(
                     x + edges[0] + PAD_X,
                     top + PAD_Y,
@@ -138,18 +159,50 @@ impl TableLayout {
         }
     }
 
+    fn edges(&self, row: usize, column: usize) -> Option<NSRect> {
+        let (left, right) = (*self.columns.get(column)?, *self.columns.get(column + 1)?);
+        let (top, bottom) = (*self.rows.get(row)?, *self.rows.get(row + 1)?);
+        Some(rect(left, top, right - left, bottom - top))
+    }
+
+    /// Where the text of a cell goes, for a table with the given corner.
+    pub fn text_area(&self, corner: NSPoint, row: usize, column: usize) -> Option<NSRect> {
+        let area = self.edges(row, column)?;
+        Some(rect(
+            corner.x + area.origin.x + PAD_X,
+            corner.y + MARGIN + area.origin.y + PAD_Y,
+            area.size.width - 2.0 * PAD_X,
+            area.size.height - 2.0 * PAD_Y,
+        ))
+    }
+
     fn inner<'a>(&self, edges: &'a [f64]) -> impl Iterator<Item = f64> + 'a {
         edges[1..edges.len() - 1].iter().map(|e| e.floor())
     }
 
-    /// Row and column at a point, or `None` outside of the table.
+    /// Row and column at a point, or `None` above, below or before the table.
     pub fn cell_at(&self, corner: NSPoint, point: NSPoint) -> Option<(usize, usize)> {
         let find = |edges: &[f64], at: f64| edges.windows(2).position(|e| e[0] <= at && at < e[1]);
-        Some((
-            find(&self.rows, point.y - corner.y - MARGIN)?,
-            find(&self.columns, point.x - corner.x)?,
-        ))
+        let last = self.columns.len() - 2;
+        let x = point.x - corner.x;
+        if x < 0.0 {
+            return None;
+        }
+        let row = find(&self.rows, point.y - corner.y - MARGIN)?;
+        Some((row, find(&self.columns, x).unwrap_or(last)))
     }
+}
+
+/// Paragraph style of the text in a cell.
+pub fn cell_paragraph(alignment: Alignment) -> Retained<NSMutableParagraphStyle> {
+    let paragraph = NSMutableParagraphStyle::new();
+    paragraph.setLineHeightMultiple(theme::LINE_HEIGHT);
+    paragraph.setAlignment(match alignment {
+        Alignment::Center => NSTextAlignment::Center,
+        Alignment::Right => NSTextAlignment::Right,
+        Alignment::Left | Alignment::None => NSTextAlignment::Left,
+    });
+    paragraph
 }
 
 /// A table in the text, with the source range of each of its cells.
@@ -157,6 +210,18 @@ pub struct PlacedTable {
     pub range: Range<usize>,
     pub cells: Vec<Vec<Range<usize>>>,
     pub layout: std::rc::Rc<TableLayout>,
+}
+
+impl PlacedTable {
+    /// Row and column of the cell that contains a source range.
+    pub fn cell_with(&self, range: &Range<usize>) -> Option<(usize, usize)> {
+        self.cells.iter().enumerate().find_map(|(r, row)| {
+            let c = row
+                .iter()
+                .position(|cell| cell.start <= range.start && range.end <= cell.end)?;
+            Some((r, c))
+        })
+    }
 }
 
 fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {
@@ -173,7 +238,7 @@ fn measure(text: &NSAttributedString, width: f64) -> NSSize {
 }
 
 /// Text attributes for a piece of a cell. Links are only colored: they open
-/// from the source, or from an exported file.
+/// while the cell is being edited.
 fn attributes(style: &Style, size: f64, mtm: MainThreadMarker) -> Retained<theme::Attributes> {
     let plain = Style {
         link: None,
@@ -204,13 +269,7 @@ fn attributed(
     size: f64,
     mtm: MainThreadMarker,
 ) -> Retained<NSAttributedString> {
-    let paragraph = NSMutableParagraphStyle::new();
-    paragraph.setLineHeightMultiple(theme::LINE_HEIGHT);
-    paragraph.setAlignment(match alignment {
-        Alignment::Center => NSTextAlignment::Center,
-        Alignment::Right => NSTextAlignment::Right,
-        Alignment::Left | Alignment::None => NSTextAlignment::Left,
-    });
+    let paragraph = cell_paragraph(alignment);
     let result = NSMutableAttributedString::new();
     for (text, style) in &cell.pieces {
         let attributes = attributes(style, size, mtm);
