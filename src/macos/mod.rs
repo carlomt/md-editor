@@ -4,6 +4,7 @@ mod document;
 mod format_bar;
 mod menu;
 mod print;
+mod table_view;
 mod text_view;
 mod theme;
 

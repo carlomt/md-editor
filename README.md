@@ -7,7 +7,8 @@ else on screen.
 ## Features
 
 - **Formatted view.** Read and edit the document with its formatting applied.
-  Markdown syntax is hidden, and appears only around the caret.
+  Markdown syntax is hidden, and appears only around the caret. Tables are drawn
+  as such; click a cell to edit its source.
 - **Formatting bar** below the title, as in TextEdit: headings, bold, italic,
   underline, strikethrough, lists, quotes, code and links.
 - **Source view** (⇧⌘T). Shows the plain Markdown source in a monospaced font.
@@ -61,8 +62,9 @@ under Privacy & Security.
 
 ## Limitations
 
-- In the editor, images appear as their description and tables as monospaced source
-  text. Both are rendered in the exported files.
+- In the editor, images appear as their description. They are rendered in the
+  exported files.
+- Links inside tables open from the source, not from the drawn table.
 - Fonts, colors and alignment are missing on purpose: Markdown cannot store them.
   Underline is saved as an HTML `<u>` tag, which some Markdown viewers ignore.
 - Files must be encoded in UTF-8.
@@ -73,6 +75,7 @@ under Privacy & Security.
 |------|----------|
 | `src/markdown.rs` | Parsing, and which style each character has |
 | `src/edit.rs` | Formatting commands |
+| `src/table.rs` | Column widths of tables |
 | `src/export.rs`, `src/export.css` | HTML export |
 | `src/macos/` | AppKit interface, printing and PDF export |
 

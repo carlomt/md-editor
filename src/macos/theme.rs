@@ -17,12 +17,12 @@ pub type Attributes = NSMutableDictionary<NSAttributedStringKey, AnyObject>;
 
 pub const DEFAULT_SIZE: f64 = 15.0;
 
-const LINE_HEIGHT: f64 = 1.2;
+pub const LINE_HEIGHT: f64 = 1.2;
 const LIST_INDENT: f64 = 24.0;
 const QUOTE_INDENT: f64 = 18.0;
 const CODE_INDENT: f64 = 12.0;
 
-fn set(attributes: &Attributes, key: &'static NSAttributedStringKey, value: &AnyObject) {
+pub fn set(attributes: &Attributes, key: &'static NSAttributedStringKey, value: &AnyObject) {
     // SAFETY: attribute names are immutable strings, and every caller passes
     // the type of value documented for its key.
     unsafe {
@@ -144,8 +144,13 @@ fn font(style: &Style, size: f64, mtm: MainThreadMarker) -> Retained<NSFont> {
     }
 }
 
+/// Indentation due to lists and quotes.
+pub fn block_indent(p: &Paragraph) -> f64 {
+    f64::from(p.quote) * QUOTE_INDENT + f64::from(p.list) * LIST_INDENT
+}
+
 fn paragraph_style(p: &Paragraph, size: f64) -> Retained<NSMutableParagraphStyle> {
-    let mut indent = f64::from(p.quote) * QUOTE_INDENT + f64::from(p.list) * LIST_INDENT;
+    let mut indent = block_indent(p);
     if p.code {
         indent += CODE_INDENT;
     }
@@ -157,6 +162,19 @@ fn paragraph_style(p: &Paragraph, size: f64) -> Retained<NSMutableParagraphStyle
         ListMarker::Task => width("[x] ", size),
     };
     let style = NSMutableParagraphStyle::new();
+    if p.space > 0 {
+        // The first line of a drawn table is as tall as the table.
+        style.setMinimumLineHeight(p.space.into());
+        style.setMaximumLineHeight(p.space.into());
+        return style;
+    }
+    if p.table {
+        // Makes it clear where each row begins when long rows wrap.
+        style.setLineHeightMultiple(LINE_HEIGHT);
+        style.setFirstLineHeadIndent(indent);
+        style.setHeadIndent(indent + LIST_INDENT);
+        return style;
+    }
     style.setLineHeightMultiple(LINE_HEIGHT);
     style.setHeadIndent(indent);
     style.setFirstLineHeadIndent((indent - marker).max(0.0));
@@ -168,15 +186,28 @@ fn paragraph_style(p: &Paragraph, size: f64) -> Retained<NSMutableParagraphStyle
 
 fn width(text: &str, size: f64) -> f64 {
     let attributes = Attributes::new();
-    // SAFETY: a font is the documented value for this key.
+    // SAFETY: the static is a valid AppKit constant.
     unsafe {
         set(
             &attributes,
             NSFontAttributeName,
             &NSFont::systemFontOfSize(size),
         );
+    }
+    text_width(text, &attributes)
+}
+
+pub fn text_width(text: &str, attributes: &Attributes) -> f64 {
+    // SAFETY: attributes are only built in this module and in `table_view`,
+    // with the documented values.
+    unsafe {
         NSString::from_str(text)
-            .sizeWithAttributes(Some(&attributes))
+            .sizeWithAttributes(Some(attributes))
             .width
     }
+}
+
+/// Approximate height of a line of body text.
+pub fn line_height(size: f64) -> f64 {
+    (size * 1.18 * LINE_HEIGHT).ceil()
 }

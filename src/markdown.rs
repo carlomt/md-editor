@@ -10,7 +10,7 @@
 use std::ops::Range;
 use std::rc::Rc;
 
-use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
 
 /// Syntax extensions shared by the editor and the exporters.
 pub fn options() -> Options {
@@ -60,6 +60,10 @@ pub struct Paragraph {
     pub list: u8,
     pub marker: ListMarker,
     pub code: bool,
+    /// Source of a table, visible while it is being edited.
+    pub table: bool,
+    /// Height of the line in points, if not zero: room for a drawn table.
+    pub space: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -120,6 +124,51 @@ struct Placed {
     kind: Decoration,
 }
 
+/// A cell of a table.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableCell {
+    /// Where the content is in the source, in UTF-16 units.
+    pub range: Range<usize>,
+    /// The content without Markdown syntax.
+    pub pieces: Vec<(String, Style)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Table {
+    /// Where the table is in the source, in UTF-16 units.
+    pub range: Range<usize>,
+    pub columns: Vec<Alignment>,
+    /// Lists and quotes around the table.
+    pub paragraph: Paragraph,
+    /// The first row is the header.
+    pub rows: Vec<Vec<TableCell>>,
+}
+
+impl Table {
+    /// Whether two tables look the same, wherever they are in the text.
+    pub fn looks_like(&self, other: &Table) -> bool {
+        let same_row = |(a, b): (&Vec<TableCell>, &Vec<TableCell>)| {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.pieces == b.pieces)
+        };
+        self.columns == other.columns
+            && self.paragraph == other.paragraph
+            && self.rows.len() == other.rows.len()
+            && self.rows.iter().zip(&other.rows).all(same_row)
+    }
+
+    /// A table shows its source while the selection is inside of it.
+    pub fn is_edited(&self, selection: Option<&Range<usize>>) -> bool {
+        selection.is_some_and(|s| self.range.start <= s.start && s.end <= self.range.end)
+    }
+}
+
+/// A table while parsing, in byte offsets.
+struct RawTable {
+    range: Range<usize>,
+    columns: Vec<Alignment>,
+    rows: Vec<Vec<Range<usize>>>,
+}
+
 /// An inline element and the length of its opening and closing markers.
 struct Span {
     range: Range<usize>,
@@ -143,10 +192,14 @@ pub struct Document {
     markers: Vec<Marker>,
     spans: Vec<Span>,
     decorations: Vec<Placed>,
+    raw_tables: Vec<RawTable>,
+    tables: Vec<Table>,
     links: Vec<Rc<str>>,
     headings: Vec<(String, usize)>,
     /// Byte offset -> UTF-16 offset.
     utf16: Vec<u32>,
+    /// Byte offsets where lines begin.
+    lines: Vec<usize>,
     ends_with_newline: bool,
 }
 
@@ -165,11 +218,15 @@ impl Document {
         let mut doc = Document {
             cells: vec![Cell::default(); text.len()],
             utf16: utf16_offsets(text),
+            lines: std::iter::once(0)
+                .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+                .collect(),
             ends_with_newline: text.ends_with('\n'),
             ..Default::default()
         };
         doc.walk(text);
         doc.finish_lines(text);
+        doc.tables = doc.raw_tables.iter().map(|t| doc.table(text, t)).collect();
         doc
     }
 
@@ -259,11 +316,30 @@ impl Document {
                         });
                         self.item_marker(text, range.start);
                     }
-                    Tag::Table(_) => {
-                        self.flag(&range, flag::MONO);
+                    Tag::Table(columns) => {
                         self.table_markers(bytes, &range);
+                        let end = trim_newline(bytes, &range);
+                        self.raw_tables.push(RawTable {
+                            range: range.start..end,
+                            columns,
+                            rows: Vec::new(),
+                        });
                     }
-                    Tag::TableHead => self.flag(&range, flag::BOLD),
+                    Tag::TableHead | Tag::TableRow => {
+                        if matches!(tag, Tag::TableHead) {
+                            self.flag(&range, flag::BOLD);
+                        }
+                        if let Some(table) = self.raw_tables.last_mut() {
+                            table.rows.push(Vec::new());
+                        }
+                    }
+                    Tag::TableCell => {
+                        if let Some(row) =
+                            self.raw_tables.last_mut().and_then(|t| t.rows.last_mut())
+                        {
+                            row.push(trim_blanks(bytes, range));
+                        }
+                    }
                     Tag::HtmlBlock | Tag::MetadataBlock(_) => {
                         self.flag(&range, flag::MONO | flag::DIM);
                     }
@@ -514,8 +590,89 @@ impl Document {
         }
     }
 
+    /// Extracts what has to be drawn for a table.
+    fn table(&self, text: &str, raw: &RawTable) -> Table {
+        // Flags of the whole table with every marker hidden.
+        let start = raw.range.start;
+        let mut flags: Vec<u16> = self.cells[raw.range.clone()]
+            .iter()
+            .map(|c| c.flags)
+            .collect();
+        for marker in &self.markers {
+            let from = marker.range.start.max(start);
+            let to = marker.range.end.min(raw.range.end);
+            if from < to {
+                for f in &mut flags[from - start..to - start] {
+                    *f |= flag::COLLAPSED;
+                }
+            }
+        }
+        let bytes = text.as_bytes();
+        let cell = |range: &Range<usize>| {
+            let mut pieces: Vec<(String, Style)> = Vec::new();
+            for (at, c) in text[range.clone()].char_indices() {
+                let at = range.start + at;
+                let escape = c == '\\' && bytes.get(at + 1) == Some(&b'|');
+                if flags[at - start] & flag::COLLAPSED != 0 || escape {
+                    continue;
+                }
+                let mut style = Style {
+                    flags: flags[at - start],
+                    paragraph: Paragraph::default(),
+                    link: self.link_of(&self.cells[at]),
+                };
+                if c == '|' {
+                    style.flags &= !flag::DIM;
+                }
+                match pieces.last_mut() {
+                    Some((piece, last)) if *last == style => piece.push(c),
+                    _ => pieces.push((c.to_string(), style)),
+                }
+            }
+            for (piece, style) in &mut pieces {
+                if style.has(flag::DIM) {
+                    for tag in ["<br>", "<br/>", "<br />"] {
+                        *piece = piece.replace(tag, "\n");
+                    }
+                }
+            }
+            TableCell {
+                range: self.to_utf16(range),
+                pieces,
+            }
+        };
+        Table {
+            range: self.to_utf16(&raw.range),
+            columns: raw.columns.clone(),
+            paragraph: self.cells[start].paragraph,
+            rows: raw
+                .rows
+                .iter()
+                .map(|row| row.iter().map(cell).collect())
+                .collect(),
+        }
+    }
+
+    pub fn tables(&self) -> &[Table] {
+        &self.tables
+    }
+
+    fn link_of(&self, cell: &Cell) -> Option<Rc<str>> {
+        (cell.link > 0).then(|| self.links[cell.link as usize - 1].clone())
+    }
+
     fn to_utf16(&self, range: &Range<usize>) -> Range<usize> {
         self.utf16[range.start] as usize..self.utf16[range.end] as usize
+    }
+
+    fn line_start(&self, at: usize) -> usize {
+        self.lines[self.lines.partition_point(|&l| l <= at) - 1]
+    }
+
+    /// End of the line that contains `at`, line break included.
+    fn line_end(&self, at: usize) -> usize {
+        let next = self.lines.partition_point(|&l| l <= at);
+        self.lines.get(next).copied().unwrap_or(self.cells.len())
     }
 
     fn shown(&self, marker: &Marker, caret: Option<usize>) -> bool {
@@ -526,9 +683,13 @@ impl Document {
             })
     }
 
-    /// Styled runs covering the whole text. `caret` is where the user is
-    /// editing, if anywhere; markers around it stay visible.
-    pub fn runs(&self, caret: Option<usize>) -> Vec<Run> {
+    /// Styled runs covering the whole text.
+    ///
+    /// `selection` is where the user is editing, if anywhere: markers around
+    /// the caret stay visible. `heights` has the space to reserve for each
+    /// table that is drawn, rather than shown as source.
+    pub fn runs(&self, selection: Option<&Range<usize>>, heights: &[u32]) -> Vec<Run> {
+        let caret = caret(selection);
         let mut flags: Vec<u16> = self.cells.iter().map(|c| c.flags).collect();
         for marker in &self.markers {
             let extra = match marker.hide {
@@ -541,13 +702,32 @@ impl Document {
             }
         }
 
+        let mut paragraphs: Vec<Paragraph> = self.cells.iter().map(|c| c.paragraph).collect();
+        for (i, (raw, table)) in self.raw_tables.iter().zip(&self.tables).enumerate() {
+            // From the start of the first line to the end of the last one.
+            let first = self.line_start(raw.range.start);
+            let lines = first..self.line_end(raw.range.end);
+            if table.is_edited(selection) {
+                for at in lines {
+                    flags[at] |= flag::MONO;
+                    paragraphs[at].table = true;
+                }
+                continue;
+            }
+            flags[lines.clone()].fill(flag::COLLAPSED);
+            let space = heights.get(i).copied().unwrap_or(0);
+            for paragraph in &mut paragraphs[first..self.line_end(first)] {
+                paragraph.space = space;
+            }
+        }
+
         let mut runs = Vec::new();
         let mut start = 0;
         while start < flags.len() {
             let cell = &self.cells[start];
             let same = |i: usize| {
                 flags[i] == flags[start]
-                    && self.cells[i].paragraph == cell.paragraph
+                    && paragraphs[i] == paragraphs[start]
                     && self.cells[i].link == cell.link
             };
             let mut end = start + 1;
@@ -559,8 +739,8 @@ impl Document {
                 len: span.len(),
                 style: Style {
                     flags: flags[start],
-                    paragraph: cell.paragraph,
-                    link: (cell.link > 0).then(|| self.links[cell.link as usize - 1].clone()),
+                    paragraph: paragraphs[start],
+                    link: self.link_of(cell),
                 },
             });
             start = end;
@@ -569,7 +749,8 @@ impl Document {
     }
 
     /// Decorations to draw, with their UTF-16 range.
-    pub fn decorations(&self, caret: Option<usize>) -> Vec<(Range<usize>, Decoration)> {
+    pub fn decorations(&self, selection: Option<&Range<usize>>) -> Vec<(Range<usize>, Decoration)> {
+        let caret = caret(selection);
         self.decorations
             .iter()
             .map(|d| (self.to_utf16(&d.range), d.kind))
@@ -687,6 +868,22 @@ fn common_style<'a>(
     }
 }
 
+/// The insertion point, if the selection is one.
+fn caret(selection: Option<&Range<usize>>) -> Option<usize> {
+    selection.filter(|s| s.is_empty()).map(|s| s.start)
+}
+
+fn trim_blanks(bytes: &[u8], mut range: Range<usize>) -> Range<usize> {
+    let blank = |i: usize| matches!(bytes[i], b' ' | b'\t' | b'\r');
+    while !range.is_empty() && blank(range.start) {
+        range.start += 1;
+    }
+    while !range.is_empty() && blank(range.end - 1) {
+        range.end -= 1;
+    }
+    range
+}
+
 fn utf16_offsets(text: &str) -> Vec<u32> {
     let mut map = Vec::with_capacity(text.len() + 1);
     let mut at = 0;
@@ -735,7 +932,7 @@ mod tests {
         let units: Vec<u16> = text.encode_utf16().collect();
         let mut at = 0;
         let mut out = Vec::new();
-        for run in Document::parse(text).runs(caret) {
+        for run in Document::parse(text).runs(caret.map(|c| c..c).as_ref(), &[]) {
             if !run.style.has(flag::COLLAPSED) {
                 out.extend_from_slice(&units[at..at + run.len]);
             }
@@ -748,7 +945,7 @@ mod tests {
     fn style_of(text: &str, needle: &str) -> Style {
         let at = text[..text.find(needle).unwrap()].encode_utf16().count();
         let mut pos = 0;
-        for run in Document::parse(text).runs(None) {
+        for run in Document::parse(text).runs(None, &[]) {
             pos += run.len;
             if at < pos {
                 return run.style;
@@ -836,6 +1033,42 @@ mod tests {
     }
 
     #[test]
+    fn tables() {
+        let text = "x\n\n| **A** | b |\n|--|:-:|\n| `p\\|q` | [l](u)<br>é |\n| 1 |\n\ny";
+        let doc = Document::parse(text);
+        let table = &doc.tables()[0];
+        assert_eq!(table.columns, [Alignment::None, Alignment::Center]);
+        let cell = |r: usize, c: usize| -> String {
+            table.rows[r][c].pieces.iter().map(|p| &*p.0).collect()
+        };
+        assert_eq!((cell(0, 0), cell(0, 1)), ("A".into(), "b".into()));
+        assert_eq!((cell(1, 0), cell(1, 1)), ("p|q".into(), "l\né".into()));
+        assert_eq!((cell(2, 0), cell(2, 1)), ("1".into(), "".into()));
+        assert_eq!(table.rows[0][0].range, 5..10);
+        assert!(table.rows[0][0].pieces[0].1.has(flag::BOLD));
+        assert_eq!(table.rows[1][1].pieces[0].1.link.as_deref(), Some("u"));
+
+        // Drawn: the source takes no space, except for the reserved height.
+        let runs = doc.runs(None, &[90]);
+        assert_eq!(visible(text, None), "x\n\n\ny");
+        assert_eq!(
+            runs.iter()
+                .filter(|r| r.style.paragraph.space == 90)
+                .count(),
+            1
+        );
+        // Edited, with a caret or with a selection inside of the table.
+        assert_eq!(visible("|a|\n|-|\n|b|\n", Some(2)), "|a|\n|-|\n|b|\n");
+        let inside = table.range.start + 1..table.range.end;
+        assert!(
+            doc.runs(Some(&inside), &[90])
+                .iter()
+                .any(|r| r.style.paragraph.table)
+        );
+        assert!(!table.is_edited(Some(&(0..table.range.end))));
+    }
+
+    #[test]
     fn underline_tags() {
         assert_eq!(visible("a <u>b **c**</u> <b>d</b>", None), "a b c <b>d</b>");
         assert_eq!(visible("<u>a\n\nb</u>", None), "<u>a\n\nb</u>");
@@ -868,7 +1101,7 @@ mod tests {
     fn rule_is_replaced_until_edited() {
         let doc = Document::parse("a\n\n---\n\nb");
         assert_eq!(doc.decorations(None), [(3..6, Decoration::Rule)]);
-        assert!(doc.decorations(Some(4)).is_empty());
+        assert!(doc.decorations(Some(&(4..4))).is_empty());
     }
 
     #[test]
@@ -884,7 +1117,7 @@ mod tests {
         let units: Vec<u16> = text.encode_utf16().collect();
         let mut at = 0;
         let mut current = None;
-        for run in Document::parse(text).runs(None) {
+        for run in Document::parse(text).runs(None, &[]) {
             for unit in &units[at..at + run.len] {
                 let p = *current.get_or_insert(run.style.paragraph);
                 assert_eq!(p, run.style.paragraph, "at {at}");
@@ -901,7 +1134,10 @@ mod tests {
         let diff = |a: &str, b: &str| {
             let (ta, tb): (Vec<u16>, Vec<u16>) =
                 (a.encode_utf16().collect(), b.encode_utf16().collect());
-            let (ra, rb) = (Document::parse(a).runs(None), Document::parse(b).runs(None));
+            let (ra, rb) = (
+                Document::parse(a).runs(None, &[]),
+                Document::parse(b).runs(None, &[]),
+            );
             dirty_range(&ta, &ra, &tb, &rb)
         };
         assert_eq!(diff("abc", "abc"), 3..3);
@@ -934,7 +1170,7 @@ mod tests {
         };
         let mut text = sample.to_string();
         let mut units: Vec<u16> = text.encode_utf16().collect();
-        let mut runs = Document::parse(&text).runs(None);
+        let mut runs = Document::parse(&text).runs(None, &[]);
         for step in 0..4000 {
             if step % 200 == 0 {
                 text = sample.to_string();
@@ -950,7 +1186,7 @@ mod tests {
             text.replace_range(a..b, pieces[rand(pieces.len())]);
             let new_units: Vec<u16> = text.encode_utf16().collect();
             let caret = (rand(2) == 0).then(|| rand(new_units.len() + 1));
-            let new_runs = Document::parse(&text).runs(caret);
+            let new_runs = Document::parse(&text).runs(caret.map(|c| c..c).as_ref(), &[]);
             let dirty = dirty_range(&units, &runs, &new_units, &new_runs);
             let (old, new) = (expand(&runs), expand(&new_runs));
             assert_eq!(new.len(), new_units.len());

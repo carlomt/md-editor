@@ -7,11 +7,12 @@ use std::ptr;
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSBezierPath, NSColor, NSLayoutManager, NSLineCapStyle, NSTextContainer, NSTextStorage,
-    NSTextView,
+    NSBezierPath, NSColor, NSEvent, NSEventModifierFlags, NSLayoutManager, NSLineCapStyle,
+    NSTextContainer, NSTextStorage, NSTextView,
 };
 use objc2_foundation::{NSPoint, NSRange, NSRect, NSSize};
 
+use super::table_view::PlacedTable;
 use super::theme;
 use crate::markdown::Decoration;
 
@@ -21,11 +22,12 @@ pub struct Ivars {
     /// The view does not keep its storage alive when it is given a container.
     storage: Retained<NSTextStorage>,
     decorations: RefCell<Decorations>,
+    tables: RefCell<Vec<PlacedTable>>,
 }
 
 define_class!(
-    // SAFETY: the designated initializer is called, and the only overridden
-    // method calls super.
+    // SAFETY: the designated initializer is called, and the overridden
+    // methods call super.
     #[unsafe(super(NSTextView))]
     #[thread_kind = MainThreadOnly]
     #[name = "MDEEditorView"]
@@ -37,6 +39,25 @@ define_class!(
         fn draw_view_background(&self, rect: NSRect) {
             let _: () = unsafe { msg_send![super(self), drawViewBackgroundInRect: rect] };
             self.draw_decorations(rect);
+            self.draw_tables(rect);
+        }
+
+        /// A click on a drawn table goes to the source of that cell.
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            let point = self.convertPoint_fromView(event.locationInWindow(), None);
+            let extend = event.modifierFlags().contains(NSEventModifierFlags::Shift);
+            match self.table_cell_at(point) {
+                Some(at) if !extend => {
+                    if let Some(window) = self.window() {
+                        window.makeFirstResponder(Some(self));
+                    }
+                    let caret = NSRange::new(at, 0);
+                    self.setSelectedRange(caret);
+                    self.scrollRangeToVisible(caret);
+                }
+                _ => unsafe { msg_send![super(self), mouseDown: event] },
+            }
         }
     }
 );
@@ -58,6 +79,7 @@ impl EditorView {
         let this = Self::alloc(mtm).set_ivars(Ivars {
             storage,
             decorations: RefCell::default(),
+            tables: RefCell::default(),
         });
         // SAFETY: this is the designated initializer of NSTextView.
         unsafe { msg_send![super(this), initWithFrame: frame, textContainer: &*container] }
@@ -70,6 +92,62 @@ impl EditorView {
     pub fn set_decorations(&self, decorations: Decorations) {
         self.ivars().decorations.replace(decorations);
         self.setNeedsDisplay(true);
+    }
+
+    pub fn set_tables(&self, tables: Vec<PlacedTable>) {
+        self.ivars().tables.replace(tables);
+        self.setNeedsDisplay(true);
+    }
+
+    /// Width that text can use.
+    pub fn text_width(&self) -> f64 {
+        // SAFETY: called on the main thread.
+        let container = unsafe { self.textContainer() };
+        container.map_or(0.0, |c| c.size().width - 2.0 * c.lineFragmentPadding())
+    }
+
+    /// Top left corner of the space reserved for a table.
+    fn table_corner(&self, table: &PlacedTable) -> Option<NSPoint> {
+        if table.range.end > self.storage().length() {
+            return None; // Not restyled yet.
+        }
+        // SAFETY: called on the main thread, and the out pointer may be null.
+        unsafe {
+            let (layout, container) = (self.layoutManager()?, self.textContainer()?);
+            let glyph = layout.glyphIndexForCharacterAtIndex(table.range.start);
+            if glyph >= layout.numberOfGlyphs() {
+                return None;
+            }
+            let line =
+                layout.lineFragmentRectForGlyphAtIndex_effectiveRange(glyph, ptr::null_mut());
+            let origin = self.textContainerOrigin();
+            Some(NSPoint::new(
+                origin.x + container.lineFragmentPadding() + table.layout.indent,
+                origin.y + line.origin.y,
+            ))
+        }
+    }
+
+    fn draw_tables(&self, dirty: NSRect) {
+        for table in self.ivars().tables.borrow().iter() {
+            let Some(corner) = self.table_corner(table) else {
+                continue;
+            };
+            let bottom = corner.y + f64::from(table.layout.space());
+            if bottom >= dirty.origin.y && corner.y <= dirty.origin.y + dirty.size.height {
+                table.layout.draw(corner, dirty);
+            }
+        }
+    }
+
+    /// Source position to edit after a click, if there is a table there.
+    fn table_cell_at(&self, point: NSPoint) -> Option<usize> {
+        self.ivars().tables.borrow().iter().find_map(|table| {
+            let corner = self.table_corner(table)?;
+            let (row, column) = table.layout.cell_at(corner, point)?;
+            let cell = table.cells.get(row)?.get(column)?;
+            Some(cell.end)
+        })
     }
 
     fn draw_decorations(&self, dirty: NSRect) {

@@ -5,6 +5,7 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ops::Range;
+use std::rc::Rc;
 
 use block2::RcBlock;
 use objc2::rc::{Allocated, Retained};
@@ -15,22 +16,25 @@ use objc2_app_kit::{
     NSControlStateValueOff, NSControlStateValueOn, NSDocument, NSDocumentController, NSMenuItem,
     NSModalResponseOK, NSPopUpButton, NSSavePanel, NSScrollView, NSTextDelegate, NSTextField,
     NSTextInputClient, NSTextStorage, NSTextStorageDelegate, NSTextStorageEditActions, NSTextView,
-    NSTextViewDelegate, NSWindow, NSWindowController, NSWindowStyleMask, NSWorkspace,
+    NSTextViewDelegate, NSViewFrameDidChangeNotification, NSWindow, NSWindowController,
+    NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
-    NSArray, NSData, NSError, NSInteger, NSNotFound, NSNotification, NSObjectProtocol, NSPoint,
-    NSRange, NSRect, NSSize, NSString, NSURL, NSUserDefaults, ns_string,
+    NSArray, NSData, NSError, NSInteger, NSNotFound, NSNotification, NSNotificationCenter,
+    NSObject, NSObjectNSDelayedPerforming, NSObjectProtocol, NSPoint, NSRange, NSRect,
+    NSRunLoopCommonModes, NSSize, NSString, NSURL, NSUserDefaults, ns_string,
 };
 use objc2_uniform_type_identifiers::UTType;
 
 use super::format_bar::{FormatBar, State};
 use super::menu::tr;
 use super::print::PrintJob;
+use super::table_view::{PlacedTable, TableLayout};
 use super::text_view::EditorView;
 use super::theme;
 use crate::edit::{self, Block, Edit};
 use crate::export;
-use crate::markdown::{Document, ListMarker, Run, Style, dirty_range, flag};
+use crate::markdown::{Document, ListMarker, Run, Style, Table, dirty_range, flag};
 
 const BOM: &str = "\u{feff}";
 
@@ -40,6 +44,10 @@ struct Shown {
     text: Vec<u16>,
     parsed: Document,
     runs: Vec<Run>,
+    /// Layouts of the drawn tables, kept while nothing about them changes.
+    tables: Vec<(Table, Rc<TableLayout>)>,
+    /// Text width and font size used for `tables`.
+    fit: (f64, f64),
 }
 
 #[derive(Default)]
@@ -122,6 +130,37 @@ define_class!(
                     false
                 }
             }
+        }
+
+        /// Tables depend on the width of the window.
+        #[unsafe(method(mdeViewFrameChanged:))]
+        fn view_frame_changed(&self, _notification: &NSNotification) {
+            let Some(view) = self.ivars().view.get() else {
+                return;
+            };
+            let stale = self
+                .ivars()
+                .shown
+                .try_borrow()
+                .is_ok_and(|s| !s.tables.is_empty() && s.fit.0 != view.text_width());
+            if stale {
+                // The text may be in the middle of its layout, so wait for the
+                // next turn of the run loop.
+                // SAFETY: the method exists and takes one object.
+                unsafe {
+                    let update = sel!(mdeUpdateTables:);
+                    NSObject::cancelPreviousPerformRequestsWithTarget_selector_object(
+                        self, update, None,
+                    );
+                    let modes = NSArray::from_slice(&[NSRunLoopCommonModes]);
+                    self.performSelector_withObject_afterDelay_inModes(update, None, 0.0, &modes);
+                }
+            }
+        }
+
+        #[unsafe(method(mdeUpdateTables:))]
+        fn update_tables(&self, _sender: Option<&AnyObject>) {
+            self.restyle();
         }
 
         #[unsafe(method(validateMenuItem:))]
@@ -388,6 +427,16 @@ impl MarkdownDocument {
         controller.setWindowFrameAutosaveName(ns_string!("Document"));
         self.addWindowController(&controller);
 
+        // SAFETY: the method exists and takes the notification; AppKit removes
+        // the observer by itself.
+        unsafe {
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                self,
+                sel!(mdeViewFrameChanged:),
+                Some(NSViewFrameDidChangeNotification),
+                Some(&view),
+            );
+        }
         let _ = self.ivars().view.set(view);
         let text = self.ivars().loaded.take();
         self.load(&text);
@@ -434,7 +483,11 @@ impl MarkdownDocument {
         let source = ivars.source.get();
         let size = font_size();
         let selection = view.selectedRange();
-        let caret = (ivars.touched.get() && selection.length == 0).then_some(selection.location);
+        let editing = ivars
+            .touched
+            .get()
+            .then(|| selection.location..selection.location + selection.length);
+        let editing = editing.as_ref();
 
         let old = ivars.shown.take();
         let reuse = edited.is_none() && old.text.len() == storage.length() && !old.text.is_empty();
@@ -450,13 +503,27 @@ impl MarkdownDocument {
             return; // Not valid Unicode: leave it unstyled.
         }
 
+        let fit = (view.text_width(), size);
+        let mut tables: Vec<(Table, Rc<TableLayout>)> = Vec::new();
+        if !source {
+            for table in parsed.tables() {
+                let known = old.tables.iter().find(|(t, _)| t.looks_like(table));
+                let layout = match known {
+                    Some((_, layout)) if old.fit == fit => layout.clone(),
+                    _ => Rc::new(TableLayout::new(table, fit.0, size, self.mtm())),
+                };
+                tables.push((table.clone(), layout));
+            }
+        }
+        let heights: Vec<u32> = tables.iter().map(|(_, layout)| layout.space()).collect();
+
         let runs = if source {
             vec![Run {
                 len: length,
                 style: Style::default(),
             }]
         } else {
-            parsed.runs(caret)
+            parsed.runs(editing, &heights)
         };
         let mut dirty = dirty_range(&old.text, &old.runs, &text, &runs);
         if let Some(edited) = edited {
@@ -502,9 +569,30 @@ impl MarkdownDocument {
         view.set_decorations(if source {
             Vec::new()
         } else {
-            parsed.decorations(caret)
+            parsed.decorations(editing)
         });
-        ivars.shown.replace(Shown { text, parsed, runs });
+        view.set_tables(
+            tables
+                .iter()
+                .filter(|(table, _)| !table.is_edited(editing))
+                .map(|(table, layout)| PlacedTable {
+                    range: table.range.clone(),
+                    cells: table
+                        .rows
+                        .iter()
+                        .map(|row| row.iter().map(|cell| cell.range.clone()).collect())
+                        .collect(),
+                    layout: layout.clone(),
+                })
+                .collect(),
+        );
+        ivars.shown.replace(Shown {
+            text,
+            parsed,
+            runs,
+            tables,
+            fit,
+        });
         self.update_bar();
     }
 

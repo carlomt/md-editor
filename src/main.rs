@@ -4,6 +4,7 @@
 mod edit;
 mod export;
 mod markdown;
+mod table;
 
 #[cfg(target_os = "macos")]
 mod macos;
