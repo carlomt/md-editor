@@ -38,6 +38,15 @@ pub fn set_appearance(value: isize, app: &NSApplication) {
     apply_appearance(app);
 }
 
+/// Whether inserted images are copied to the folder of the document.
+pub fn copies_images() -> bool {
+    !NSUserDefaults::standardUserDefaults().boolForKey(ns_string!("LinkImagesInPlace"))
+}
+
+pub fn set_copies_images(copy: bool) {
+    NSUserDefaults::standardUserDefaults().setBool_forKey(!copy, ns_string!("LinkImagesInPlace"));
+}
+
 /// Creates the window. The pop-up button sends `mdeChooseAppearance:`.
 pub fn window(mtm: MainThreadMarker) -> Retained<NSWindow> {
     let rect = |x, y, w, h| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
@@ -45,7 +54,7 @@ pub fn window(mtm: MainThreadMarker) -> Retained<NSWindow> {
     let window = unsafe {
         let window = NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
-            rect(0.0, 0.0, 380.0, 118.0),
+            rect(0.0, 0.0, 500.0, 146.0),
             NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
             NSBackingStoreType::Buffered,
             true,
@@ -58,11 +67,11 @@ pub fn window(mtm: MainThreadMarker) -> Retained<NSWindow> {
     let label =
         NSTextField::labelWithString(&NSString::from_str(tr("Appearance:", "Aspetto:")), mtm);
     label.setAlignment(NSTextAlignment::Right);
-    label.setFrame(rect(20.0, 66.0, 100.0, 20.0));
+    label.setFrame(rect(20.0, 94.0, 100.0, 20.0));
 
     let choice = NSPopUpButton::initWithFrame_pullsDown(
         NSPopUpButton::alloc(mtm),
-        rect(126.0, 62.0, 230.0, 26.0),
+        rect(126.0, 90.0, 230.0, 26.0),
         false,
     );
     for title in [
@@ -77,26 +86,45 @@ pub fn window(mtm: MainThreadMarker) -> Retained<NSWindow> {
     // chain, which ends with the delegate of the application.
     unsafe { choice.setAction(Some(sel!(mdeChooseAppearance:))) };
 
-    // SAFETY: as above.
-    let remote = unsafe {
-        NSButton::checkboxWithTitle_target_action(
-            &NSString::from_str(tr(
-                "Load images from the internet",
-                "Carica le immagini da internet",
-            )),
-            None,
-            Some(sel!(mdeAllowRemoteImages:)),
-            mtm,
-        )
+    let checkbox = |title: &str, action, on, y| {
+        // SAFETY: as above.
+        let button = unsafe {
+            NSButton::checkboxWithTitle_target_action(
+                &NSString::from_str(title),
+                None,
+                Some(action),
+                mtm,
+            )
+        };
+        button.setState(if on {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        button.setFrame(rect(126.0, y, 354.0, 20.0));
+        button
     };
-    remote.setState(if images::remote_allowed() {
-        NSControlStateValueOn
-    } else {
-        NSControlStateValueOff
-    });
-    remote.setFrame(rect(126.0, 24.0, 240.0, 20.0));
+    let copy = checkbox(
+        tr(
+            "Copy inserted images to the document’s folder",
+            "Copia le immagini inserite nella cartella del documento",
+        ),
+        sel!(mdeCopyImages:),
+        copies_images(),
+        52.0,
+    );
+    let remote = checkbox(
+        tr(
+            "Load images from the internet",
+            "Carica le immagini da internet",
+        ),
+        sel!(mdeAllowRemoteImages:),
+        images::remote_allowed(),
+        24.0,
+    );
 
     if let Some(content) = window.contentView() {
+        content.addSubview(&copy);
         content.addSubview(&remote);
         content.addSubview(&label);
         content.addSubview(&choice);

@@ -1,6 +1,7 @@
 //! Markdown to standalone HTML. The PDF export prints this same page.
 
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use pulldown_cmark::{CowStr, Event, Parser, Tag, TagEnd, html};
@@ -90,6 +91,52 @@ pub fn mime_type(path: &Path) -> Option<&'static str> {
         "bmp" => "image/bmp",
         _ => return None,
     })
+}
+
+/// Copies a file to a folder, and returns the path of the copy.
+///
+/// Files that are already there, or in a folder inside of it, stay where they
+/// are. Nothing is ever overwritten: a different file with the same name makes
+/// the copy get a number.
+pub fn copy_into(folder: &Path, file: &Path) -> io::Result<PathBuf> {
+    if file.canonicalize()?.starts_with(folder.canonicalize()?) {
+        return Ok(file.to_path_buf());
+    }
+    let data = fs::read(file)?;
+    let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = file
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    let mut number = 0;
+    loop {
+        let name = match number {
+            0 => format!("{stem}{extension}"),
+            n => format!("{stem}-{n}{extension}"),
+        };
+        let path = folder.join(name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut copy) => {
+                if let Err(error) = copy.write_all(&data) {
+                    // Half a file is of no use.
+                    let _ = fs::remove_file(&path);
+                    return Err(error);
+                }
+                return Ok(path);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if fs::read(&path).is_ok_and(|old| old == data) {
+                    return Ok(path);
+                }
+                number += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Markdown for an image file. The path is relative to the folder of the
@@ -209,6 +256,31 @@ mod tests {
         assert!(page.contains("src=\"data:image/png;base64,YWJjZA==\""));
         assert!(page.contains("src=\"no.png\""));
         assert!(page.contains("src=\"https://e.x/i.png\""));
+    }
+
+    #[test]
+    fn copies_never_overwrite() {
+        let root = std::env::temp_dir().join(format!("md-editor-copy-{}", std::process::id()));
+        let (from, to) = (root.join("from"), root.join("to"));
+        fs::create_dir_all(&from).unwrap();
+        fs::create_dir_all(to.join("img")).unwrap();
+        let file = from.join("a.b.png");
+        let copy = || copy_into(&to, &file).unwrap();
+
+        fs::write(&file, b"one").unwrap();
+        assert_eq!(copy(), to.join("a.b.png"));
+        assert_eq!(copy(), to.join("a.b.png")); // The same image again.
+        fs::write(&file, b"two").unwrap();
+        assert_eq!(copy(), to.join("a.b-1.png"));
+        assert_eq!(copy(), to.join("a.b-1.png"));
+        assert_eq!(fs::read(to.join("a.b.png")).unwrap(), b"one");
+        assert_eq!(fs::read(to.join("a.b-1.png")).unwrap(), b"two");
+
+        let inside = to.join("img/x.png");
+        fs::write(&inside, b"x").unwrap();
+        assert_eq!(copy_into(&to, &inside).unwrap(), inside);
+        assert!(copy_into(&to, &from.join("missing.png")).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

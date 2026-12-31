@@ -25,15 +25,16 @@ use objc2_foundation::{
 use objc2_uniform_type_identifiers::UTTypeImage;
 use pulldown_cmark::Alignment;
 
-use super::document::{MarkdownDocument, font_size};
+use super::document::{MarkdownDocument, font_size, show_error};
 use super::format_bar::State;
 use super::images;
 use super::menu::tr;
+use super::settings;
 use super::table_view::{PlacedTable, TableLayout, cell_paragraph};
 use super::text_view::{Click, EditorView, Owner, PlacedImage};
 use super::theme;
 use crate::edit::{self, Block, Edit};
-use crate::export::image_markdown;
+use crate::export::{copy_into, image_markdown};
 use crate::markdown::{
     Document, Image, Kind, ListMarker, Run, Style, Table, Zone, dirty_range, flag,
 };
@@ -850,6 +851,8 @@ impl MarkdownDocument {
                         .iter()
                         .filter_map(|url| Some(PathBuf::from(url.path()?.to_string())))
                         .collect();
+                    // Another sheet may be needed.
+                    panel.orderOut(None);
                     this.insert_images(&pane, &files);
                 }
             })
@@ -870,6 +873,25 @@ impl MarkdownDocument {
             return true;
         }
         let folder = self.folder();
+        let mut copies = Vec::new();
+        if settings::copies_images() {
+            let Some(folder) = &folder else {
+                self.save_and_insert(files);
+                return true;
+            };
+            for file in files {
+                match copy_into(folder, file) {
+                    Ok(copy) => copies.push(copy),
+                    Err(error) => {
+                        let message = format!("{}: {error}", file.display());
+                        let window = self.windowForSheet();
+                        show_error(&message, window.as_deref(), self.mtm());
+                        return true;
+                    }
+                }
+            }
+        }
+        let files = if copies.is_empty() { files } else { &copies };
         let images: Vec<String> = files
             .iter()
             .map(|file| image_markdown(file, folder.as_deref()))
@@ -901,6 +923,29 @@ impl MarkdownDocument {
             },
         );
         true
+    }
+
+    /// A document without a file has no folder for the images: saves it first.
+    fn save_and_insert(&self, files: &[PathBuf]) {
+        self.ivars().waiting.replace(files.to_vec());
+        // SAFETY: the method has the signature that NSDocument expects.
+        unsafe {
+            self.saveDocumentWithDelegate_didSaveSelector_contextInfo(
+                Some(self),
+                Some(sel!(mdeDocument:didSave:contextInfo:)),
+                ptr::null_mut(),
+            );
+        }
+    }
+
+    /// Goes on after the document has been saved.
+    pub fn insert_waiting(&self, files: &[PathBuf]) {
+        if !files.is_empty()
+            && self.fileURL().is_some()
+            && let Some(pane) = self.active_pane()
+        {
+            self.insert_images(&pane, files);
+        }
     }
 
     /// Asks for a line number and selects that line.

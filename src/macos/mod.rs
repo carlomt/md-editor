@@ -51,6 +51,11 @@ define_class!(
             settings::set_appearance(sender.indexOfSelectedItem(), &app);
         }
 
+        #[unsafe(method(mdeCopyImages:))]
+        fn copy_images(&self, sender: &NSButton) {
+            settings::set_copies_images(sender.state() == NSControlStateValueOn);
+        }
+
         #[unsafe(method(mdeAllowRemoteImages:))]
         fn allow_remote_images(&self, sender: &NSButton) {
             images::set_remote_allowed(sender.state() == NSControlStateValueOn);

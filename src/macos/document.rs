@@ -4,6 +4,8 @@
 //! recent files; this class adds the editor and the exports.
 
 use std::cell::{Cell, OnceCell, RefCell};
+use std::ffi::c_void;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use block2::RcBlock;
@@ -50,6 +52,8 @@ pub struct Ivars {
     pub(super) bar: OnceCell<FormatBar>,
     /// Whether the window has already been on screen.
     shown: Cell<bool>,
+    /// Images to insert as soon as the document is saved.
+    pub(super) waiting: RefCell<Vec<PathBuf>>,
     pub(super) source: Cell<bool>,
     /// Set once the user clicks or types in the document.
     pub(super) touched: Cell<bool>,
@@ -215,6 +219,14 @@ define_class!(
         #[unsafe(method(mdeInsertImage:))]
         fn insert_image(&self, _sender: Option<&AnyObject>) {
             self.ask_image();
+        }
+
+        #[unsafe(method(mdeDocument:didSave:contextInfo:))]
+        fn did_save(&self, _document: &NSDocument, saved: bool, _context: *mut c_void) {
+            let files = self.ivars().waiting.take();
+            if saved {
+                self.insert_waiting(&files);
+            }
         }
 
         #[unsafe(method(mdeInsertTable:))]
@@ -630,7 +642,7 @@ impl MarkdownDocument {
         let path = export::percent_decode(link.split('#').next().unwrap_or_default());
         let folder = self.fileURL().and_then(|url| url.path());
         let Some(folder) = folder else { return };
-        let folder = std::path::PathBuf::from(folder.to_string());
+        let folder = PathBuf::from(folder.to_string());
         let target = folder.with_file_name("").join(path);
         if !target.exists() {
             return;
@@ -663,9 +675,9 @@ impl MarkdownDocument {
     }
 
     /// Folder of the file, which relative paths start from.
-    pub fn folder(&self) -> Option<std::path::PathBuf> {
+    pub fn folder(&self) -> Option<PathBuf> {
         let path = self.fileURL()?.path()?;
-        Some(std::path::PathBuf::from(path.to_string()).with_file_name(""))
+        Some(PathBuf::from(path.to_string()).with_file_name(""))
     }
 
     fn html(&self) -> String {
