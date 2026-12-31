@@ -9,6 +9,10 @@ else on screen.
 - **Formatted view.** Read and edit the document as it will look: Markdown syntax
   never appears. Bold, headings, lists and links are edited as in a word
   processor, and tables cell by cell.
+- **Images** appear in the text, from files next to the document or from the
+  internet. Downloading them can be turned off in the settings.
+- **Links** open in the default browser. Those to other Markdown files open in the
+  editor.
 - **Formatting bar** below the title, as in TextEdit: headings, bold, italic,
   underline, strikethrough, lists, quotes, code, links and tables.
 - **Source view**, from the button at the end of the bar or with ⇧⌘T. Shows the plain Markdown source in a monospaced font.
@@ -72,8 +76,7 @@ under Privacy & Security.
 
 ## Limitations
 
-- In the editor, images appear as their description. They are rendered in the
-  exported files.
+- The description of an image can only be changed in the source view.
 - Text found with ⌘F inside a table is shown by highlighting its cell.
 - Some overlaps of styles in the middle of a word cannot be written in Markdown.
   In that case the style is applied to the whole word.

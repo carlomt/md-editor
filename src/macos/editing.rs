@@ -25,12 +25,15 @@ use pulldown_cmark::Alignment;
 
 use super::document::{MarkdownDocument, font_size};
 use super::format_bar::State;
+use super::images;
 use super::menu::tr;
 use super::table_view::{PlacedTable, TableLayout, cell_paragraph};
-use super::text_view::{Click, EditorView, Owner};
+use super::text_view::{Click, EditorView, Owner, PlacedImage};
 use super::theme;
 use crate::edit::{self, Block, Edit};
-use crate::markdown::{Document, Kind, ListMarker, Run, Style, Table, Zone, dirty_range, flag};
+use crate::markdown::{
+    Document, Image, Kind, ListMarker, Run, Style, Table, Zone, dirty_range, flag,
+};
 use crate::table::{Grid, decode_cell, encode_cell};
 use crate::wysiwyg::{self, Action, Change, Mark};
 
@@ -42,8 +45,10 @@ struct Shown {
     runs: Vec<Run>,
     /// Layouts of the drawn tables, kept while nothing about them changes.
     tables: Vec<(Table, Rc<TableLayout>)>,
-    /// Text width and font size used for `tables`.
-    fit: (f64, f64),
+    /// Whether there are images, whose size depends on the width too.
+    has_images: bool,
+    /// Text width, font size and generation of the images used for `tables`.
+    fit: (f64, f64, u64),
 }
 
 pub struct Pane {
@@ -63,6 +68,8 @@ struct Spot {
     row: usize,
     column: usize,
     alignment: Alignment,
+    /// Width that images can have.
+    image_limit: f64,
     /// The content of the cell in the main text.
     range: RefCell<Range<usize>>,
 }
@@ -109,11 +116,11 @@ impl Pane {
         self.shown.borrow().parsed.clone()
     }
 
-    /// Whether the tables were laid out for another width.
+    /// Whether tables and images were laid out for another width.
     pub fn is_stale(&self) -> bool {
-        self.shown
-            .try_borrow()
-            .is_ok_and(|s| !s.tables.is_empty() && s.fit.0 != self.view.text_width())
+        self.shown.try_borrow().is_ok_and(|s| {
+            (!s.tables.is_empty() || s.has_images) && s.fit.0 != self.view.text_width()
+        })
     }
 
     fn cluster(&self, at: usize) -> Range<usize> {
@@ -237,6 +244,13 @@ impl MarkdownDocument {
         }
     }
 
+    /// Updates what depends on the window or on the images.
+    pub fn restyle_panes(&self) {
+        for pane in [self.main_pane(), self.cell_pane()].into_iter().flatten() {
+            self.restyle(&pane);
+        }
+    }
+
     /// Updates the attributes after an edit or a movement of the caret.
     pub fn restyle(&self, pane: &Rc<Pane>) {
         let view = &pane.view;
@@ -269,21 +283,33 @@ impl MarkdownDocument {
             return; // Not valid Unicode: leave it unstyled.
         }
 
-        let fit = (view.text_width(), size);
+        let folder = self.folder();
+        let find = |image: &Image| images::find(&image.url, folder.as_deref(), self.mtm());
+        if !source {
+            // Loading an image changes the generation, so it has to be done
+            // before using it.
+            let cells = parsed.tables().iter().flat_map(|t| &t.rows).flatten();
+            for (_, style) in cells.flat_map(|c| &c.pieces) {
+                if let Some(image) = &style.image {
+                    find(image);
+                }
+            }
+        }
+        let fit = (view.text_width(), size, images::generation());
         let mut tables: Vec<(Table, Rc<TableLayout>)> = Vec::new();
         if !source {
             for table in parsed.tables() {
                 let known = old.tables.iter().find(|(t, _)| t.looks_like(table));
                 let layout = match known {
                     Some((_, layout)) if old.fit == fit => layout.clone(),
-                    _ => Rc::new(TableLayout::new(table, fit.0, size, self.mtm())),
+                    _ => Rc::new(TableLayout::new(table, fit.0, size, &find, self.mtm())),
                 };
                 tables.push((table.clone(), layout));
             }
         }
         let heights: Vec<u32> = tables.iter().map(|(_, layout)| layout.space()).collect();
 
-        let runs = if source {
+        let mut runs = if source {
             vec![Run {
                 len: length,
                 style: Style::default(),
@@ -291,6 +317,32 @@ impl MarkdownDocument {
         } else {
             parsed.runs(caret, &heights)
         };
+        let mut placed: Vec<PlacedImage> = Vec::new();
+        let mut at = 0;
+        for run in &mut runs {
+            if let Some(image) = run.style.image.clone() {
+                let limit = match &pane.spot {
+                    Some(spot) => spot.image_limit,
+                    None => fit.0 - theme::block_indent(&run.style.paragraph) - 8.0,
+                };
+                let limit = limit.max(24.0);
+                let found = find(&image);
+                let label = image_label(&image);
+                let size = match &found {
+                    Some(found) => images::fit(found, limit),
+                    None => theme::label_size(&label, limit),
+                };
+                run.style.room = size;
+                placed.push(PlacedImage {
+                    at,
+                    size,
+                    image: found,
+                    label,
+                });
+            }
+            at += run.len;
+        }
+        let has_images = !placed.is_empty();
         let mut dirty = dirty_range(&old.text, &old.runs, &text, &runs);
         // An empty edit is a deletion, which leaves nothing to restyle.
         if let Some(edited) = edited.filter(|e| !e.is_empty()) {
@@ -324,6 +376,7 @@ impl MarkdownDocument {
         } else {
             parsed.decorations(caret)
         });
+        view.set_images(placed);
         view.set_tables(
             tables
                 .iter()
@@ -343,6 +396,7 @@ impl MarkdownDocument {
             parsed,
             runs,
             tables,
+            has_images,
             fit,
         });
         let moved = pane
@@ -428,7 +482,7 @@ impl MarkdownDocument {
         let mut style = Style {
             flags: marks.iter().fold(0, |flags, m| flags | m.kind.flags()),
             paragraph,
-            link: None,
+            ..Default::default()
         };
         // The height of a drawn table is not for text.
         style.paragraph.space = 0;
@@ -955,6 +1009,7 @@ impl MarkdownDocument {
         let found = doc.tables().get(table)?;
         let range = found.rows.get(row)?.get(column)?.range.clone();
         let area = main.view.cell_area(table, row, column)?;
+        let image_limit = main.shown.borrow().tables.get(table)?.1.image_limit;
 
         let view = EditorView::new(area, self.mtm());
         configure(&view, self);
@@ -974,6 +1029,7 @@ impl MarkdownDocument {
                 row,
                 column,
                 alignment: found.columns[column],
+                image_limit,
                 range: RefCell::new(range.clone()),
             }),
         );
@@ -1264,6 +1320,19 @@ impl MarkdownDocument {
         if let Some(index) = doc.tables().iter().position(|t| t.range.start == at) {
             self.begin_cell(index, 0, 0, Place::Start);
         }
+    }
+}
+
+/// What to show in place of an image that is not available.
+fn image_label(image: &Image) -> String {
+    if !image.alt.trim().is_empty() {
+        return image.alt.replace('\n', " ");
+    }
+    let name = image.url.rsplit('/').next().unwrap_or_default();
+    if name.is_empty() || image.url.starts_with("data:") {
+        tr("Image", "Immagine").to_string()
+    } else {
+        name.to_string()
     }
 }
 

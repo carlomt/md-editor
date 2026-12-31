@@ -3,6 +3,7 @@
 mod document;
 mod editing;
 mod format_bar;
+mod images;
 mod menu;
 mod print;
 mod settings;
@@ -16,7 +17,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSPopUpButton, NSWindow,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSButton,
+    NSControlStateValueOn, NSPopUpButton, NSWindow,
 };
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol};
 
@@ -47,6 +49,12 @@ define_class!(
         fn choose_appearance(&self, sender: &NSPopUpButton) {
             let app = NSApplication::sharedApplication(self.mtm());
             settings::set_appearance(sender.indexOfSelectedItem(), &app);
+        }
+
+        #[unsafe(method(mdeAllowRemoteImages:))]
+        fn allow_remote_images(&self, sender: &NSButton) {
+            images::set_remote_allowed(sender.state() == NSControlStateValueOn);
+            document::restyle_documents(self.mtm());
         }
     }
 

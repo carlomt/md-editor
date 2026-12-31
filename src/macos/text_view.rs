@@ -2,16 +2,17 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ops::Range;
-use std::ptr;
+use std::ptr::{self, NonNull};
 
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSBezierPath, NSColor, NSEvent, NSLayoutManager, NSLineCapStyle, NSPasteboard,
-    NSPasteboardTypeString, NSTextContainer, NSTextStorage, NSTextView,
+    NSBezierPath, NSColor, NSCompositingOperation, NSEvent, NSImage, NSLayoutManager,
+    NSLayoutManagerDelegate, NSLineCapStyle, NSPasteboard, NSPasteboardTypeString, NSStringDrawing,
+    NSTextContainer, NSTextStorage, NSTextView,
 };
-use objc2_foundation::{NSPoint, NSRange, NSRect, NSSize, NSString};
+use objc2_foundation::{NSNumber, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString};
 
 use super::table_view::PlacedTable;
 use super::theme;
@@ -35,6 +36,19 @@ pub trait Owner {
     fn find(&self, view: &EditorView, sender: Option<&AnyObject>) -> bool;
 }
 
+/// Space above an image, in points.
+const IMAGE_GAP: f64 = 4.0;
+
+/// An image in the text.
+pub struct PlacedImage {
+    /// The character that stands for it.
+    pub at: usize,
+    pub size: (u32, u32),
+    /// `None` if it is not available: a box with the label is drawn instead.
+    pub image: Option<Retained<NSImage>>,
+    pub label: String,
+}
+
 pub type Decorations = Vec<(Range<usize>, Decoration)>;
 
 pub struct Ivars {
@@ -42,6 +56,7 @@ pub struct Ivars {
     storage: Retained<NSTextStorage>,
     decorations: RefCell<Decorations>,
     tables: RefCell<Vec<PlacedTable>>,
+    images: RefCell<Vec<PlacedImage>>,
     /// Table, row and column covered by the editor of a cell.
     edited: Cell<Option<(usize, usize, usize)>>,
     composing: Cell<bool>,
@@ -62,7 +77,14 @@ define_class!(
         fn draw_view_background(&self, rect: NSRect) {
             let _: () = unsafe { msg_send![super(self), drawViewBackgroundInRect: rect] };
             self.draw_decorations(rect);
+        }
+
+        /// Tables and images go over the highlight of the selection.
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, rect: NSRect) {
+            let _: () = unsafe { msg_send![super(self), drawRect: rect] };
             self.draw_tables(rect);
+            self.draw_images(rect);
         }
 
         #[unsafe(method(mouseDown:))]
@@ -114,6 +136,38 @@ define_class!(
             }
         }
     }
+
+    unsafe impl NSObjectProtocol for EditorView {}
+
+    unsafe impl NSLayoutManagerDelegate for EditorView {
+        /// Makes lines as tall as the images in them.
+        #[unsafe(method(layoutManager:shouldSetLineFragmentRect:lineFragmentUsedRect:baselineOffset:inTextContainer:forGlyphRange:))]
+        fn should_set_line(
+            &self,
+            layout: &NSLayoutManager,
+            line: NonNull<NSRect>,
+            used: NonNull<NSRect>,
+            baseline: NonNull<f64>,
+            _container: &NSTextContainer,
+            glyphs: NSRange,
+        ) -> bool {
+            // SAFETY: the out pointer may be null, and the others are valid and
+            // not shared for the duration of the call.
+            unsafe {
+                let range =
+                    layout.characterRangeForGlyphRange_actualGlyphRange(glyphs, ptr::null_mut());
+                let tallest = self.tallest_image(range);
+                let missing = tallest + IMAGE_GAP - *baseline.as_ptr();
+                let grows = tallest > 0.0 && missing > 0.0;
+                if grows {
+                    (*line.as_ptr()).size.height += missing;
+                    (*used.as_ptr()).size.height += missing;
+                    *baseline.as_ptr() += missing;
+                }
+                grows
+            }
+        }
+    }
 );
 
 impl EditorView {
@@ -134,12 +188,16 @@ impl EditorView {
             storage,
             decorations: RefCell::default(),
             tables: RefCell::default(),
+            images: RefCell::default(),
             edited: Cell::default(),
             composing: Cell::default(),
             owner: OnceCell::new(),
         });
         // SAFETY: this is the designated initializer of NSTextView.
-        unsafe { msg_send![super(this), initWithFrame: frame, textContainer: &*container] }
+        let this: Retained<Self> =
+            unsafe { msg_send![super(this), initWithFrame: frame, textContainer: &*container] };
+        layout.setDelegate(Some(ProtocolObject::from_ref(&*this)));
+        this
     }
 
     pub fn storage(&self) -> &NSTextStorage {
@@ -283,6 +341,84 @@ impl EditorView {
         }
     }
 
+    pub fn set_images(&self, images: Vec<PlacedImage>) {
+        self.ivars().images.replace(images);
+        self.setNeedsDisplay(true);
+    }
+
+    /// Height of the tallest image in a range, or zero.
+    fn tallest_image(&self, range: NSRange) -> f64 {
+        let storage = self.storage();
+        let end = (range.location + range.length).min(storage.length());
+        let mut tallest = 0.0_f64;
+        let mut at = range.location;
+        while at < end {
+            let mut found = NSRange::new(at, 1);
+            // SAFETY: the position is within the text, and the pointer valid.
+            let height = unsafe {
+                storage.attribute_atIndex_effectiveRange(theme::image_height(), at, &mut found)
+            };
+            if let Some(height) = height.and_then(|h| h.downcast::<NSNumber>().ok()) {
+                tallest = tallest.max(height.as_f64());
+            }
+            at = (found.location + found.length).max(at + 1);
+        }
+        tallest
+    }
+
+    fn draw_images(&self, dirty: NSRect) {
+        // SAFETY: called on the main thread.
+        let Some(layout) = (unsafe { self.layoutManager() }) else {
+            return;
+        };
+        let origin = self.textContainerOrigin();
+        let selection = self.selectedRange();
+        for image in self.ivars().images.borrow().iter() {
+            if image.at >= self.storage().length() {
+                continue; // Not restyled yet.
+            }
+            let glyph = layout.glyphIndexForCharacterAtIndex(image.at);
+            if glyph >= layout.numberOfGlyphs() {
+                continue;
+            }
+            // SAFETY: the glyph exists and the out pointer may be null.
+            let line = unsafe {
+                layout.lineFragmentRectForGlyphAtIndex_effectiveRange(glyph, ptr::null_mut())
+            };
+            let place = layout.locationForGlyphAtIndex(glyph);
+            let size = NSSize::new(image.size.0.into(), image.size.1.into());
+            let area = NSRect::new(
+                NSPoint::new(
+                    origin.x + line.origin.x + place.x,
+                    origin.y + line.origin.y + place.y - size.height,
+                ),
+                size,
+            );
+            if area.origin.y > dirty.origin.y + dirty.size.height
+                || area.origin.y + size.height < dirty.origin.y
+            {
+                continue;
+            }
+            match &image.image {
+                // SAFETY: an empty source rectangle means the whole image.
+                Some(image) => unsafe {
+                    image.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
+                        area,
+                        NSRect::ZERO,
+                        NSCompositingOperation::SourceOver,
+                        1.0,
+                        true,
+                        None,
+                    );
+                },
+                None => draw_label(area, &image.label),
+            }
+            if selection.location <= image.at && image.at < selection.location + selection.length {
+                highlight(area);
+            }
+        }
+    }
+
     fn draw_tables(&self, dirty: NSRect) {
         let selection = self.selectedRange();
         let selected = selection.location..selection.location + selection.length;
@@ -298,6 +434,9 @@ impl EditorView {
                     .then(|| table.cell_with(&selected))
                     .flatten();
                 table.layout.draw(corner, dirty, edited, found);
+                if selected.start <= table.range.start && table.range.end <= selected.end {
+                    highlight(table.layout.area(corner));
+                }
             }
         }
     }
@@ -379,6 +518,27 @@ impl EditorView {
                 Decoration::Checkbox(done) => draw_checkbox(bounds, *done),
             }
         }
+    }
+}
+
+/// Shows that something drawn over the text is selected.
+fn highlight(area: NSRect) {
+    NSColor::selectedTextBackgroundColor()
+        .colorWithAlphaComponent(0.4)
+        .setFill();
+    NSBezierPath::bezierPathWithRect(area).fill();
+}
+
+fn draw_label(area: NSRect, label: &str) {
+    theme::code_background().setFill();
+    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(area, 4.0, 4.0).fill();
+    let inside = NSRect::new(
+        NSPoint::new(area.origin.x + theme::LABEL_PAD, area.origin.y + 2.0),
+        NSSize::new(area.size.width - 2.0 * theme::LABEL_PAD, area.size.height),
+    );
+    // SAFETY: the attributes are built with the documented values.
+    unsafe {
+        NSString::from_str(label).drawInRect_withAttributes(inside, Some(&theme::label()));
     }
 }
 

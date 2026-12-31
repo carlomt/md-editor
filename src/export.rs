@@ -1,7 +1,7 @@
 //! Markdown to standalone HTML. The PDF export prints this same page.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use pulldown_cmark::{CowStr, Event, Parser, Tag, TagEnd, html};
 
@@ -60,11 +60,23 @@ fn add_heading_ids(events: &mut [Event]) {
     }
 }
 
-fn embed_image(folder: &Path, url: &str) -> Option<String> {
-    if url.contains("://") || url.starts_with("data:") {
-        return None;
+/// The file that a relative or absolute path in a document refers to.
+pub fn local_path(folder: Option<&Path>, url: &str) -> Option<PathBuf> {
+    let path = match url.strip_prefix("file://") {
+        Some(path) => path,
+        None if url.contains("://") || url.starts_with("data:") || url.is_empty() => return None,
+        None => url,
+    };
+    let path = PathBuf::from(percent_decode(path));
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        Some(folder?.join(path))
     }
-    let path = folder.join(percent_decode(url));
+}
+
+fn embed_image(folder: &Path, url: &str) -> Option<String> {
+    let path = local_path(Some(folder), url)?;
     let extension = path.extension()?.to_str()?.to_lowercase();
     let mime = match extension.as_str() {
         "png" => "image/png",
@@ -154,6 +166,17 @@ mod tests {
         assert!(page.contains("src=\"data:image/png;base64,YWJjZA==\""));
         assert!(page.contains("src=\"no.png\""));
         assert!(page.contains("src=\"https://e.x/i.png\""));
+    }
+
+    #[test]
+    fn paths() {
+        let folder = Some(Path::new("/d"));
+        let path = |url| local_path(folder, url).map(|p| p.to_string_lossy().into_owned());
+        assert_eq!(path("a%20b.png").as_deref(), Some("/d/a b.png"));
+        assert_eq!(path("/x.png").as_deref(), Some("/x.png"));
+        assert_eq!(path("file:///x.png").as_deref(), Some("/x.png"));
+        assert_eq!(path("https://e.x/i.png"), None);
+        assert_eq!(local_path(None, "a.png"), None);
     }
 
     #[test]

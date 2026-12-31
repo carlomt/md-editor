@@ -6,23 +6,32 @@ use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::{AnyThread, msg_send};
 use objc2_app_kit::{
-    NSAttributedStringNSExtendedStringDrawing, NSBezierPath, NSColor,
-    NSForegroundColorAttributeName, NSMutableParagraphStyle, NSParagraphStyleAttributeName,
-    NSStringDrawingOptions, NSTextAlignment, NSUnderlineStyleAttributeName,
+    NSAttributedStringAttachmentConveniences, NSAttributedStringNSExtendedStringDrawing,
+    NSBezierPath, NSColor, NSForegroundColorAttributeName, NSImage, NSMutableParagraphStyle,
+    NSParagraphStyleAttributeName, NSStringDrawingOptions, NSTextAlignment, NSTextAttachment,
+    NSUnderlineStyleAttributeName,
 };
 use objc2_foundation::{
-    NSAttributedString, NSMutableAttributedString, NSNumber, NSPoint, NSRect, NSSize, NSString,
+    NSAttributedString, NSMutableAttributedString, NSNumber, NSPoint, NSRange, NSRect, NSSize,
+    NSString,
 };
 use pulldown_cmark::Alignment;
 
+use super::images;
 use super::theme;
-use crate::markdown::{Style, Table, TableCell, flag};
+use crate::markdown::{Image, Style, Table, TableCell, flag};
 use crate::table::column_widths;
 
 const PAD_X: f64 = 10.0;
 const PAD_Y: f64 = 5.0;
 /// Space above and below the table.
 const MARGIN: f64 = 4.0;
+
+/// Looks for an image that has been loaded.
+pub type Find<'a> = &'a dyn Fn(&Image) -> Option<Retained<NSImage>>;
+
+/// The same, with the size to draw it.
+type Fitted<'a> = &'a dyn Fn(&Image) -> Option<(Retained<NSImage>, (u32, u32))>;
 
 struct Cell {
     text: Retained<NSAttributedString>,
@@ -36,24 +45,38 @@ pub struct TableLayout {
     /// Top edge of each row, plus the bottom edge of the last one.
     rows: Vec<f64>,
     cells: Vec<Vec<Cell>>,
+    /// Width that images in a cell can have.
+    pub image_limit: f64,
     /// Distance from the left margin of the text.
     pub indent: f64,
 }
 
 impl TableLayout {
-    pub fn new(table: &Table, available: f64, size: f64, mtm: MainThreadMarker) -> Self {
+    pub fn new(
+        table: &Table,
+        available: f64,
+        size: f64,
+        find: Find,
+        mtm: MainThreadMarker,
+    ) -> Self {
         let indent = theme::block_indent(&table.paragraph);
         let available = (available - indent).max(1.0);
         let count = table.columns.len();
+        let image_limit = (available / count.max(1) as f64 - 2.0 * PAD_X - 2.0).max(24.0);
+        let find = |image: &Image| {
+            let image = find(image)?;
+            let size = images::fit(&image, image_limit);
+            Some((image, size))
+        };
         let mut natural = vec![0.0_f64; count];
         let mut minimum = vec![0.0_f64; count];
         let mut texts = Vec::new();
         for row in &table.rows {
             let mut line = Vec::new();
             for (i, cell) in row.iter().enumerate().take(count) {
-                let text = attributed(cell, table.columns[i], size, mtm);
+                let text = attributed(cell, table.columns[i], size, &find, mtm);
                 natural[i] = natural[i].max(measure(&text, 1.0e6).width);
-                minimum[i] = minimum[i].max(longest_word(cell, size, mtm));
+                minimum[i] = minimum[i].max(longest_word(cell, size, &find, mtm));
                 line.push(text);
             }
             texts.push(line);
@@ -90,6 +113,7 @@ impl TableLayout {
             columns,
             rows,
             cells,
+            image_limit,
             indent,
         }
     }
@@ -176,6 +200,16 @@ impl TableLayout {
         ))
     }
 
+    /// The whole table, for the given corner.
+    pub fn area(&self, corner: NSPoint) -> NSRect {
+        rect(
+            corner.x,
+            corner.y + MARGIN,
+            self.columns[self.columns.len() - 1],
+            self.rows[self.rows.len() - 1],
+        )
+    }
+
     fn inner<'a>(&self, edges: &'a [f64]) -> impl Iterator<Item = f64> + 'a {
         edges[1..edges.len() - 1].iter().map(|e| e.floor())
     }
@@ -240,10 +274,14 @@ fn measure(text: &NSAttributedString, width: f64) -> NSSize {
 /// Text attributes for a piece of a cell. Links are only colored: they open
 /// while the cell is being edited.
 fn attributes(style: &Style, size: f64, mtm: MainThreadMarker) -> Retained<theme::Attributes> {
-    let plain = Style {
+    let mut plain = Style {
         link: None,
         ..style.clone()
     };
+    if style.image.is_some() {
+        // The description of an image that is not available.
+        plain.flags = flag::ITALIC;
+    }
     let attributes = theme::formatted(&plain, size, mtm);
     if style.link.is_some() {
         // SAFETY: a color and a number are the documented values of these keys.
@@ -267,16 +305,26 @@ fn attributed(
     cell: &TableCell,
     alignment: Alignment,
     size: f64,
+    find: Fitted,
     mtm: MainThreadMarker,
 ) -> Retained<NSAttributedString> {
     let paragraph = cell_paragraph(alignment);
     let result = NSMutableAttributedString::new();
     for (text, style) in &cell.pieces {
+        if let Some((image, (width, height))) = style.image.as_deref().and_then(find) {
+            let attachment = NSTextAttachment::new();
+            attachment.setImage(Some(&image));
+            attachment.setBounds(rect(0.0, 0.0, width.into(), height.into()));
+            result.appendAttributedString(&NSAttributedString::attributedStringWithAttachment(
+                &attachment,
+            ));
+            // Extra leading would be proportional to the image.
+            paragraph.setLineHeightMultiple(1.0);
+            continue;
+        }
         let attributes = attributes(style, size, mtm);
-        // SAFETY: a paragraph style is the documented value of this key, and
-        // the attributes are valid for any string.
+        // SAFETY: the attributes are valid for any string.
         unsafe {
-            theme::set(&attributes, NSParagraphStyleAttributeName, &paragraph);
             let piece: Retained<NSAttributedString> = msg_send![
                 NSAttributedString::alloc(),
                 initWithString: &*NSString::from_str(text),
@@ -285,13 +333,22 @@ fn attributed(
             result.appendAttributedString(&piece);
         }
     }
+    // SAFETY: a paragraph style is the documented value of this key.
+    unsafe {
+        result.addAttribute_value_range(
+            NSParagraphStyleAttributeName,
+            &paragraph,
+            NSRange::new(0, result.length()),
+        );
+    }
     Retained::into_super(result)
 }
 
-fn longest_word(cell: &TableCell, size: f64, mtm: MainThreadMarker) -> f64 {
+fn longest_word(cell: &TableCell, size: f64, find: Fitted, mtm: MainThreadMarker) -> f64 {
     let mut longest = 0.0_f64;
     for (text, style) in &cell.pieces {
-        if style.has(flag::COLLAPSED) {
+        if let Some((_, (width, _))) = style.image.as_deref().and_then(find) {
+            longest = longest.max(width.into());
             continue;
         }
         let attributes = attributes(style, size, mtm);

@@ -6,10 +6,11 @@ use objc2::runtime::AnyObject;
 use objc2_app_kit::{
     NSBackgroundColorAttributeName, NSColor, NSFont, NSFontAttributeName, NSFontManager,
     NSFontTraitMask, NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName,
-    NSLinkAttributeName, NSMutableParagraphStyle, NSParagraphStyleAttributeName,
-    NSStrikethroughStyleAttributeName, NSStringDrawing, NSUnderlineStyleAttributeName,
+    NSKernAttributeName, NSLinkAttributeName, NSMutableParagraphStyle,
+    NSParagraphStyleAttributeName, NSStrikethroughStyleAttributeName, NSStringDrawing,
+    NSUnderlineStyleAttributeName,
 };
-use objc2_foundation::{NSAttributedStringKey, NSMutableDictionary, NSNumber, NSString};
+use objc2_foundation::{NSAttributedStringKey, NSMutableDictionary, NSNumber, NSString, ns_string};
 
 use crate::markdown::{ListMarker, Paragraph, Style, flag};
 
@@ -28,6 +29,11 @@ pub fn set(attributes: &Attributes, key: &'static NSAttributedStringKey, value: 
     unsafe {
         let _: () = objc2::msg_send![attributes, setObject: value, forKey: key];
     }
+}
+
+/// Private attribute with the height of an image.
+pub fn image_height() -> &'static NSAttributedStringKey {
+    ns_string!("MDEImageHeight")
 }
 
 /// Attributes of the source view: one plain monospaced font.
@@ -64,7 +70,20 @@ pub fn formatted(style: &Style, size: f64, mtm: MainThreadMarker) -> Retained<At
         if style.has(flag::COLLAPSED) {
             return attributes;
         }
-        if style.has(flag::CODE) {
+        if style.has(flag::IMAGE) {
+            // The character is as wide as the image, and the layout manager
+            // makes the line as tall.
+            set(
+                &attributes,
+                NSKernAttributeName,
+                &NSNumber::new_f64(style.room.0.into()),
+            );
+            set(
+                &attributes,
+                image_height(),
+                &NSNumber::new_f64(style.room.1.into()),
+            );
+        } else if style.has(flag::CODE) {
             set(
                 &attributes,
                 NSBackgroundColorAttributeName,
@@ -111,7 +130,7 @@ fn color(style: &Style) -> Retained<NSColor> {
 }
 
 fn font(style: &Style, size: f64, mtm: MainThreadMarker) -> Retained<NSFont> {
-    if style.has(flag::COLLAPSED) {
+    if style.has(flag::COLLAPSED | flag::IMAGE) {
         // Zero would mean "default size".
         return NSFont::systemFontOfSize(0.01);
     }
@@ -203,4 +222,32 @@ pub fn text_width(text: &str, attributes: &Attributes) -> f64 {
 /// Approximate height of a line of body text.
 pub fn line_height(size: f64) -> f64 {
     (size * 1.18 * LINE_HEIGHT).ceil()
+}
+
+/// Space at the sides of a label.
+pub const LABEL_PAD: f64 = 8.0;
+
+/// Attributes of the label drawn in place of an image.
+pub fn label() -> Retained<Attributes> {
+    let attributes = Attributes::new();
+    // SAFETY: the statics are valid AppKit constants.
+    unsafe {
+        set(
+            &attributes,
+            NSFontAttributeName,
+            &NSFont::systemFontOfSize(12.0),
+        );
+        set(
+            &attributes,
+            NSForegroundColorAttributeName,
+            &NSColor::secondaryLabelColor(),
+        );
+    }
+    attributes
+}
+
+/// Size of a label, in points.
+pub fn label_size(text: &str, limit: f64) -> (u32, u32) {
+    let width = text_width(text, &label()).ceil() + 2.0 * LABEL_PAD;
+    (width.min(limit).max(1.0) as u32, 20)
 }

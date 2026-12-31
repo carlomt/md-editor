@@ -39,6 +39,8 @@ pub mod flag {
     pub const INVISIBLE: u16 = 1 << 7;
     /// `<u>` tags, since Markdown itself has no underline.
     pub const UNDERLINE: u16 = 1 << 8;
+    /// The character that stands for a whole image.
+    pub const IMAGE: u16 = 1 << 9;
 }
 
 /// What a list line starts with; used to align the text that follows.
@@ -70,6 +72,16 @@ pub struct Style {
     pub flags: u16,
     pub paragraph: Paragraph,
     pub link: Option<Rc<str>>,
+    pub image: Option<Rc<Image>>,
+    /// Width and height to leave for the image, in points.
+    pub room: (u32, u32),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Image {
+    pub url: String,
+    /// Description, shown when the image is not available.
+    pub alt: String,
 }
 
 impl Style {
@@ -101,6 +113,8 @@ struct Cell {
     paragraph: Paragraph,
     /// Index into `Document::links`, plus one.
     link: u32,
+    /// Index into `Document::images`, plus one, on the first character only.
+    image: u32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -137,7 +151,6 @@ pub enum Zone {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
     Link,
-    Image,
     Underline,
     Strike,
     Bold,
@@ -149,7 +162,7 @@ impl Kind {
     pub fn flags(self) -> u16 {
         match self {
             Kind::Link => 0,
-            Kind::Image | Kind::Italic => flag::ITALIC,
+            Kind::Italic => flag::ITALIC,
             Kind::Underline => flag::UNDERLINE,
             Kind::Strike => flag::STRIKE,
             Kind::Bold => flag::BOLD,
@@ -242,6 +255,9 @@ pub struct Document {
     raw_tables: Vec<RawTable>,
     tables: Vec<Table>,
     links: Vec<Rc<str>>,
+    images: Vec<Rc<Image>>,
+    /// Source of each image, in UTF-16 offsets once parsing is over.
+    image_ranges: Vec<Range<usize>>,
     headings: Vec<(String, usize)>,
     /// Byte offset -> UTF-16 offset.
     utf16: Vec<u32>,
@@ -260,6 +276,20 @@ pub struct Document {
 struct OpenLink {
     range: Range<usize>,
     inner: Option<Range<usize>>,
+    /// Destination, if it is an image.
+    image: Option<String>,
+    text: String,
+}
+
+impl OpenLink {
+    fn new(range: Range<usize>, image: Option<String>) -> Self {
+        OpenLink {
+            range,
+            inner: None,
+            image,
+            text: String::new(),
+        }
+    }
 }
 
 struct OpenHeading {
@@ -312,6 +342,10 @@ impl Document {
             span.close = at(range.end) - at(inner.end);
             span.range = at(range.start)..at(range.end);
         }
+        self.image_ranges = self.image_ranges.iter().map(|r| self.to_utf16(r)).collect();
+        for range in &self.image_ranges {
+            zones[range.start + 1..range.end].fill(Zone::Inline);
+        }
         for raw in &self.raw_tables {
             let lines = self.line_start(raw.range.start)..self.line_end(raw.range.end);
             self.marked.push((lines.clone(), Zone::Table));
@@ -335,6 +369,11 @@ impl Document {
 
     pub fn spans(&self) -> &[Span] {
         &self.spans
+    }
+
+    /// Source of each image, in UTF-16 offsets.
+    pub fn images(&self) -> &[Range<usize>] {
+        &self.image_ranges
     }
 
     pub fn prefixes(&self) -> &[Range<usize>] {
@@ -376,6 +415,9 @@ impl Document {
                 inner.start = inner.start.min(range.start);
                 inner.end = inner.end.max(range.end);
             }
+            if let (Some(link), Event::Text(t) | Event::Code(t)) = (links.last_mut(), &event) {
+                link.text.push_str(t);
+            }
             if let (Some(h), Event::Text(t) | Event::Code(t)) = (&mut heading, &event) {
                 h.text.push_str(t);
             }
@@ -413,11 +455,10 @@ impl Document {
                             dest_url.to_string()
                         };
                         self.link(&range, url);
-                        links.push(OpenLink { range, inner: None });
+                        links.push(OpenLink::new(range, None));
                     }
                     Tag::Image { dest_url, .. } => {
-                        self.link(&range, dest_url.to_string());
-                        links.push(OpenLink { range, inner: None });
+                        links.push(OpenLink::new(range, Some(dest_url.to_string())));
                     }
                     Tag::CodeBlock(kind) => {
                         self.flag(&range, flag::MONO);
@@ -488,17 +529,13 @@ impl Document {
                         }
                     }
                     TagEnd::Link | TagEnd::Image => {
-                        if let Some(link) = links.pop()
-                            && let Some(inner) = link.inner
-                        {
-                            let kind = if tag == TagEnd::Link {
-                                Kind::Link
-                            } else {
-                                Kind::Image
-                            };
+                        let Some(link) = links.pop() else { continue };
+                        if let Some(url) = link.image {
+                            self.image(link.range, url, link.text);
+                        } else if let Some(inner) = link.inner {
                             let open = inner.start - link.range.start;
                             let close = link.range.end - inner.end;
-                            self.wrap(&link.range, kind, open, close);
+                            self.wrap(&link.range, Kind::Link, open, close);
                         }
                     }
                     _ => {}
@@ -569,6 +606,19 @@ impl Document {
         for cell in &mut self.cells[range.clone()] {
             cell.link = id;
         }
+    }
+
+    /// An image is a single character to the caret: the first one.
+    fn image(&mut self, range: Range<usize>, url: String, alt: String) {
+        self.images.push(Rc::new(Image { url, alt }));
+        self.cells[range.start].image = self.images.len() as u32;
+        self.cells[range.start].flags |= flag::IMAGE;
+        self.hide(range.start..range.start + 1, Hide::Blank);
+        self.hide(range.start + 1..range.end, Hide::Collapse);
+        // Whatever is in the description is not styled text.
+        self.spans
+            .retain(|s| s.range.start < range.start || s.range.end > range.end);
+        self.image_ranges.push(range);
     }
 
     fn decorate(&mut self, range: Range<usize>, kind: Decoration) {
@@ -776,7 +826,8 @@ impl Document {
         for marker in &self.markers {
             let from = marker.range.start.max(start);
             let to = marker.range.end.min(raw.range.end);
-            if from < to {
+            let is_image = self.cells[marker.range.start].image > 0;
+            if from < to && !is_image {
                 for f in &mut flags[from - start..to - start] {
                     *f |= flag::COLLAPSED;
                 }
@@ -791,11 +842,17 @@ impl Document {
                 if flags[at - start] & flag::COLLAPSED != 0 || escape {
                     continue;
                 }
+                let image = self.image_of(&self.cells[at]);
                 let mut style = Style {
                     flags: flags[at - start],
-                    paragraph: Paragraph::default(),
                     link: self.link_of(&self.cells[at]),
+                    image: image.clone(),
+                    ..Default::default()
                 };
+                if let Some(image) = image {
+                    pieces.push((image.alt.clone(), style));
+                    continue;
+                }
                 if c == '|' {
                     style.flags &= !flag::DIM;
                 }
@@ -831,6 +888,10 @@ impl Document {
 
     pub fn tables(&self) -> &[Table] {
         &self.tables
+    }
+
+    fn image_of(&self, cell: &Cell) -> Option<Rc<Image>> {
+        (cell.image > 0).then(|| self.images[cell.image as usize - 1].clone())
     }
 
     fn link_of(&self, cell: &Cell) -> Option<Rc<str>> {
@@ -887,6 +948,7 @@ impl Document {
                 flags[i] == flags[start]
                     && paragraphs[i] == paragraphs[start]
                     && self.cells[i].link == cell.link
+                    && self.cells[i].image == cell.image
             };
             let mut end = start + 1;
             while end < flags.len() && same(end) {
@@ -899,6 +961,10 @@ impl Document {
                     flags: flags[start],
                     paragraph: paragraphs[start],
                     link: self.link_of(cell),
+                    image: self
+                        .image_of(cell)
+                        .filter(|_| flags[start] & flag::COLLAPSED == 0),
+                    room: (0, 0),
                 },
             });
             start = end;
@@ -1162,7 +1228,7 @@ mod tests {
             visible("[a **b**](http://x) <http://y>", None),
             "a b http://y"
         );
-        assert_eq!(visible("![alt](x.png)", None), "alt");
+
         assert_eq!(
             visible("[ref][1]\n\n[1]: http://x\n", None),
             "ref\n\n[1]: http://x\n"
@@ -1299,6 +1365,26 @@ mod tests {
             Document::parse("|  |  |\n|--|--|\n|  |  |").tables().len(),
             1
         );
+    }
+
+    #[test]
+    fn images_are_one_character() {
+        let text = "a ![b **c**](x.png) ![](y.png)";
+        assert_eq!(visible(text, None), "a ! !");
+        let doc = Document::parse(text);
+        assert_eq!(doc.images(), [2..19, 20..30]);
+        assert!(doc.spans().is_empty());
+        let image = style_of(text, "![b").image.unwrap();
+        assert_eq!((&*image.url, &*image.alt), ("x.png", "b c"));
+        // Inside of a link, as badges often are.
+        let badge = "[![b](x.png)](u)";
+        assert_eq!(visible(badge, None), "!");
+        assert_eq!(style_of(badge, "![b").link.as_deref(), Some("u"));
+
+        let doc = Document::parse("|![b](x.png) c|\n|-|\n");
+        let pieces = &doc.tables()[0].rows[0][0].pieces;
+        assert_eq!((&*pieces[0].0, &*pieces[1].0), ("b", " c"));
+        assert!(pieces[0].1.image.is_some() && pieces[1].1.image.is_none());
     }
 
     #[test]

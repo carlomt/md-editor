@@ -39,7 +39,6 @@ impl Mark {
             Kind::Underline => ("<u>", "</u>"),
             Kind::Code => ("`", "`"),
             Kind::Link => ("[", "]()"),
-            Kind::Image => ("![", "]()"),
         };
         Mark {
             kind,
@@ -77,7 +76,7 @@ impl Mark {
     }
 
     fn is_link(&self) -> bool {
-        matches!(self.kind, Kind::Link | Kind::Image)
+        self.kind == Kind::Link
     }
 }
 
@@ -97,6 +96,8 @@ struct Unit {
     /// Offset in the source.
     at: usize,
     prefix: bool,
+    /// The rest of the source, if the character stands for an image.
+    rest: Rc<[u16]>,
 }
 
 /// An edit, and the marks for what is typed after it.
@@ -155,10 +156,11 @@ fn region(doc: &Document, text: &[u16], sel: &Range<usize>) -> Range<usize> {
         let end = line_end(text, region.end);
         region = start..end;
         let mut wider = region.clone();
-        for span in doc.spans() {
-            if span.range.start < region.end && region.start < span.range.end {
-                wider.start = wider.start.min(span.range.start);
-                wider.end = wider.end.max(span.range.end);
+        let spans = doc.spans().iter().map(|s| &s.range);
+        for range in spans.chain(doc.images()) {
+            if range.start < region.end && region.start < range.end {
+                wider.start = wider.start.min(range.start);
+                wider.end = wider.end.max(range.end);
             }
         }
         if wider == region {
@@ -190,6 +192,7 @@ fn units(doc: &Document, text: &[u16], region: &Range<usize>) -> Vec<Unit> {
             marks: Vec::new(),
             at,
             prefix: doc.zones().get(at) == Some(&Zone::Prefix),
+            rest: Rc::default(),
         })
         .collect();
     let mut hidden = vec![false; region.len()];
@@ -215,6 +218,13 @@ fn units(doc: &Document, text: &[u16], region: &Range<usize>) -> Vec<Unit> {
         hidden[clip(close)].fill(true);
         for unit in &mut units[clip(inner)] {
             unit.marks.push(mark.clone());
+        }
+    }
+    for image in doc.images() {
+        if region.start <= image.start && image.end <= region.end {
+            let rest = image.start + 1..image.end;
+            units[image.start - region.start].rest = text[rest.clone()].into();
+            hidden[clip(rest)].fill(true);
         }
     }
     let mut hidden = hidden.into_iter();
@@ -261,6 +271,7 @@ fn write(units: &[Unit], stops: &[usize]) -> (Vec<u16>, Vec<usize>) {
         }
         if let Some(unit) = units.get(i) {
             out.push(unit.unit);
+            out.extend_from_slice(&unit.rest);
         }
     }
     (out, offsets)
@@ -288,7 +299,9 @@ fn trim(units: &mut [Unit]) {
 }
 
 fn trim_unit(unit: &mut Unit, kind: Kind, previous: &mut bool) {
-    if !*previous && (is_blank(unit.unit) || unit.unit == NEWLINE) {
+    // Next to an image, the syntax would not always be recognized.
+    let empty = is_blank(unit.unit) || unit.unit == NEWLINE || !unit.rest.is_empty();
+    if !*previous && empty {
         unit.marks.retain(|m| m.kind != kind);
     }
     *previous = has_kind(&unit.marks, kind);
@@ -387,6 +400,7 @@ pub fn replace(
         },
         at: 0,
         prefix: false,
+        rest: Rc::default(),
     });
     units.splice(first..first, new);
     trim(&mut units);
@@ -892,6 +906,21 @@ mod tests {
     }
 
     #[test]
+    fn images_are_edited_as_a_whole() {
+        // The caret after an image is really after its first character.
+        assert_eq!(typed("a !|[b](x.png)", "c"), "a ![b](x.png)c|");
+        assert_eq!(typed("a |!|[b](x.png) c", ""), "a | c");
+        assert_eq!(typed("a |![b](x.png)", "c"), "a c|![b](x.png)");
+        let (doc, text, sel) = parse("a !|[b](x.png)");
+        let edit = newline(&doc, &text, sel).unwrap();
+        assert_eq!(show(&text, edit), "a ![b](x.png)\n|");
+        let (doc, text, sel) = parse("|a !|[b](x.png)");
+        let edit = toggle(&doc, &text, sel.clone(), Kind::Bold).unwrap();
+        assert_eq!(show(&text, edit), "|**a** ![b](x.png)|");
+        assert_eq!(copy(&doc, &text, sel), text);
+    }
+
+    #[test]
     fn styles_toggle() {
         let f = |s: &str, kind| {
             let (doc, text, sel) = parse(s);
@@ -966,6 +995,7 @@ mod tests {
         assert_eq!(walk("a\n\n---\n\nb"), [0, 1, 2, 7, 8, 9]);
         assert_eq!(walk("```\nx\n```\ny"), [4, 5, 10, 11]);
         assert_eq!(walk("[a](u)"), [0, 2]);
+        assert_eq!(walk("a![b](x)c"), [0, 1, 2, 9]);
     }
 
     #[test]
@@ -1059,6 +1089,7 @@ mod tests {
             "a **b *c d* e** f ~~g h~~ `i j` k",
             "see [the **big** link](http://x.y) and <u>under *it* all</u>.",
             "***all*** of **it** here",
+            "an ![im *a* ge](x.png) and **![other](y.png) b** c",
         ] {
             let text = units_of(sample);
             let doc = Document::parse(sample);
@@ -1132,6 +1163,7 @@ mod tests {
             "`",
             "~~",
             "[x](y)",
+            "![x](y)",
             "<u>",
             "</u>",
             "|",

@@ -1,13 +1,15 @@
-//! The settings window, with the appearance of the app.
+//! The settings window.
 
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
-    NSBackingStoreType, NSPopUpButton, NSTextAlignment, NSTextField, NSWindow, NSWindowStyleMask,
+    NSBackingStoreType, NSButton, NSControlStateValueOff, NSControlStateValueOn, NSPopUpButton,
+    NSTextAlignment, NSTextField, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSUserDefaults, ns_string};
 
+use super::images;
 use super::menu::tr;
 
 /// Values of the `Appearance` preference: 0 follows the system.
@@ -43,7 +45,7 @@ pub fn window(mtm: MainThreadMarker) -> Retained<NSWindow> {
     let window = unsafe {
         let window = NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
-            rect(0.0, 0.0, 380.0, 84.0),
+            rect(0.0, 0.0, 380.0, 118.0),
             NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
             NSBackingStoreType::Buffered,
             true,
@@ -56,11 +58,11 @@ pub fn window(mtm: MainThreadMarker) -> Retained<NSWindow> {
     let label =
         NSTextField::labelWithString(&NSString::from_str(tr("Appearance:", "Aspetto:")), mtm);
     label.setAlignment(NSTextAlignment::Right);
-    label.setFrame(rect(20.0, 32.0, 100.0, 20.0));
+    label.setFrame(rect(20.0, 66.0, 100.0, 20.0));
 
     let choice = NSPopUpButton::initWithFrame_pullsDown(
         NSPopUpButton::alloc(mtm),
-        rect(126.0, 28.0, 230.0, 26.0),
+        rect(126.0, 62.0, 230.0, 26.0),
         false,
     );
     for title in [
@@ -75,7 +77,27 @@ pub fn window(mtm: MainThreadMarker) -> Retained<NSWindow> {
     // chain, which ends with the delegate of the application.
     unsafe { choice.setAction(Some(sel!(mdeChooseAppearance:))) };
 
+    // SAFETY: as above.
+    let remote = unsafe {
+        NSButton::checkboxWithTitle_target_action(
+            &NSString::from_str(tr(
+                "Load images from the internet",
+                "Carica le immagini da internet",
+            )),
+            None,
+            Some(sel!(mdeAllowRemoteImages:)),
+            mtm,
+        )
+    };
+    remote.setState(if images::remote_allowed() {
+        NSControlStateValueOn
+    } else {
+        NSControlStateValueOff
+    });
+    remote.setFrame(rect(126.0, 24.0, 240.0, 20.0));
+
     if let Some(content) = window.contentView() {
+        content.addSubview(&remote);
         content.addSubview(&label);
         content.addSubview(&choice);
     }

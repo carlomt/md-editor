@@ -25,6 +25,7 @@ use objc2_uniform_type_identifiers::UTType;
 
 use super::editing::{Pane, configure};
 use super::format_bar::FormatBar;
+use super::images;
 use super::menu::tr;
 use super::print::PrintJob;
 use super::text_view::EditorView;
@@ -134,9 +135,7 @@ define_class!(
 
         #[unsafe(method(mdeUpdateTables:))]
         fn update_tables(&self, _sender: Option<&AnyObject>) {
-            if let Some(pane) = self.main_pane() {
-                self.restyle(&pane);
-            }
+            self.restyle_panes();
         }
 
         #[unsafe(method(mdeEnterTable:))]
@@ -491,6 +490,7 @@ impl MarkdownDocument {
             return;
         };
         self.end_cell(false);
+        images::retry();
         pane.view.setString(&NSString::from_str(text));
         pane.view.setSelectedRange(NSRange::new(0, 0));
         if let Some(undo) = self.undoManager() {
@@ -603,11 +603,14 @@ impl MarkdownDocument {
             .to_string()
     }
 
+    /// Folder of the file, which relative paths start from.
+    pub fn folder(&self) -> Option<std::path::PathBuf> {
+        let path = self.fileURL()?.path()?;
+        Some(std::path::PathBuf::from(path.to_string()).with_file_name(""))
+    }
+
     fn html(&self) -> String {
-        let folder = self
-            .fileURL()
-            .and_then(|url| url.path())
-            .map(|path| std::path::PathBuf::from(path.to_string()).with_file_name(""));
+        let folder = self.folder();
         export::to_html(&self.text(), &self.title(), folder.as_deref())
     }
 
@@ -650,14 +653,23 @@ impl MarkdownDocument {
             return;
         };
         if !self.is_printing() {
-            let job = PrintJob::start(
-                &self.html(),
-                destination,
-                self.printInfo(),
-                window,
-                self.mtm(),
-            );
+            let mut html = self.html();
+            if !images::remote_allowed() {
+                let policy =
+                    "<meta http-equiv=\"Content-Security-Policy\" content=\"img-src data:\">";
+                html = html.replacen("<head>", &format!("<head>\n{policy}"), 1);
+            }
+            let job = PrintJob::start(&html, destination, self.printInfo(), window, self.mtm());
             self.ivars().job.replace(Some(job));
+        }
+    }
+}
+
+/// Updates every document, after a change in the images.
+pub fn restyle_documents(mtm: MainThreadMarker) {
+    for document in NSDocumentController::sharedDocumentController(mtm).documents() {
+        if let Some(document) = document.downcast_ref::<MarkdownDocument>() {
+            document.later(sel!(mdeUpdateTables:));
         }
     }
 }
