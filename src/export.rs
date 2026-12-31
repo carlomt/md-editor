@@ -75,10 +75,10 @@ pub fn local_path(folder: Option<&Path>, url: &str) -> Option<PathBuf> {
     }
 }
 
-fn embed_image(folder: &Path, url: &str) -> Option<String> {
-    let path = local_path(Some(folder), url)?;
+/// Type of an image file, from its extension. `None` for other files.
+pub fn mime_type(path: &Path) -> Option<&'static str> {
     let extension = path.extension()?.to_str()?.to_lowercase();
-    let mime = match extension.as_str() {
+    Some(match extension.as_str() {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
@@ -86,8 +86,51 @@ fn embed_image(folder: &Path, url: &str) -> Option<String> {
         "svg" => "image/svg+xml",
         "heic" => "image/heic",
         "avif" => "image/avif",
+        "tif" | "tiff" => "image/tiff",
+        "bmp" => "image/bmp",
         _ => return None,
-    };
+    })
+}
+
+/// Markdown for an image file. The path is relative to the folder of the
+/// document, unless they have little in common.
+pub fn image_markdown(file: &Path, folder: Option<&Path>) -> String {
+    let mut path = file.to_string_lossy().into_owned();
+    if let Some(folder) = folder {
+        let from: Vec<_> = folder.components().collect();
+        let to: Vec<_> = file.components().collect();
+        let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+        // More than the root, `Users` and the home folder.
+        if common > 3 || common == from.len() {
+            let up = std::iter::repeat_n("..".into(), from.len() - common);
+            let down = to[common..]
+                .iter()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned());
+            path = up.chain(down).collect::<Vec<String>>().join("/");
+        }
+    }
+    let mut url = String::new();
+    for c in path.chars() {
+        match c {
+            ' ' | '(' | ')' | '<' | '>' | '%' | '#' | '?' | '|' | '\\' | '*' | '_' | '`' => {
+                url.push_str(&format!("%{:02X}", c as u32));
+            }
+            c => url.push(c),
+        }
+    }
+    let alt: String = file
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+        .chars()
+        .map(|c| if "[]\\|`*_<>".contains(c) { ' ' } else { c })
+        .collect();
+    format!("![{}]({url})", alt.trim())
+}
+
+fn embed_image(folder: &Path, url: &str) -> Option<String> {
+    let path = local_path(Some(folder), url)?;
+    let mime = mime_type(&path)?;
     let data = fs::read(path).ok()?;
     Some(format!("data:{mime};base64,{}", base64(&data)))
 }
@@ -166,6 +209,31 @@ mod tests {
         assert!(page.contains("src=\"data:image/png;base64,YWJjZA==\""));
         assert!(page.contains("src=\"no.png\""));
         assert!(page.contains("src=\"https://e.x/i.png\""));
+    }
+
+    #[test]
+    fn image_paths_are_relative_when_they_can() {
+        let f = |file: &str, folder: Option<&str>| {
+            image_markdown(Path::new(file), folder.map(Path::new))
+        };
+        let folder = Some("/Users/c/docs/notes");
+        assert_eq!(
+            f("/Users/c/docs/notes/a b.png", folder),
+            "![a b](a%20b.png)"
+        );
+        assert_eq!(
+            f("/Users/c/docs/img/x(1).png", folder),
+            "![x(1)](../img/x%281%29.png)"
+        );
+        assert_eq!(
+            f("/Users/c/Desktop/x.png", folder),
+            "![x](/Users/c/Desktop/x.png)"
+        );
+        assert_eq!(f("/Users/c/x.png", Some("/Users/c")), "![x](x.png)");
+        assert_eq!(f("/x/a_b.png", None), "![a b](/x/a%5Fb.png)");
+        // And they lead back to the file.
+        let back = local_path(Some(Path::new("/d/e/f/g")), "../x%281%29.png").unwrap();
+        assert_eq!(back, Path::new("/d/e/f/g/../x(1).png"));
     }
 
     #[test]

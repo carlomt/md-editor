@@ -15,7 +15,8 @@ use objc2_app_kit::{
     NSControlStateValueOn, NSDocument, NSDocumentController, NSMenuItem, NSModalResponseOK,
     NSPopUpButton, NSSavePanel, NSScrollView, NSSegmentedControl, NSTextDelegate, NSTextStorage,
     NSTextStorageDelegate, NSTextStorageEditActions, NSTextView, NSTextViewDelegate,
-    NSViewFrameDidChangeNotification, NSWindow, NSWindowController, NSWindowStyleMask, NSWorkspace,
+    NSViewFrameDidChangeNotification, NSWindow, NSWindowController, NSWindowOrderingMode,
+    NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
     NSArray, NSData, NSError, NSInteger, NSNotification, NSNotificationCenter, NSObjectProtocol,
@@ -47,6 +48,8 @@ pub struct Ivars {
     /// The last cell, which AppKit may still be using.
     pub(super) retired: RefCell<Option<Rc<Pane>>>,
     pub(super) bar: OnceCell<FormatBar>,
+    /// Whether the window has already been on screen.
+    shown: Cell<bool>,
     pub(super) source: Cell<bool>,
     /// Set once the user clicks or types in the document.
     pub(super) touched: Cell<bool>,
@@ -84,6 +87,20 @@ define_class!(
         #[unsafe(method(makeWindowControllers))]
         fn make_window_controllers(&self) {
             self.make_window();
+        }
+
+        /// The first file takes the place of an empty new document.
+        #[unsafe(method(showWindows))]
+        fn show_windows(&self) {
+            let first = !self.ivars().shown.replace(true);
+            let blank = if first { self.blank_document() } else { None };
+            if let Some(blank) = &blank {
+                self.take_place_of(blank);
+            }
+            let _: () = unsafe { msg_send![super(self), showWindows] };
+            if let Some(blank) = blank {
+                blank.close();
+            }
         }
 
         #[unsafe(method_id(dataOfType:error:))]
@@ -193,6 +210,11 @@ define_class!(
         #[unsafe(method(mdeChooseView:))]
         fn choose_view(&self, sender: &NSSegmentedControl) {
             self.show_source(sender.selectedSegment() == 1);
+        }
+
+        #[unsafe(method(mdeInsertImage:))]
+        fn insert_image(&self, _sender: Option<&AnyObject>) {
+            self.ask_image();
         }
 
         #[unsafe(method(mdeInsertTable:))]
@@ -455,7 +477,7 @@ impl MarkdownDocument {
             window.setReleasedWhenClosed(false);
             window
         };
-        window.setContentMinSize(NSSize::new(680.0, 240.0));
+        window.setContentMinSize(NSSize::new(710.0, 240.0));
         window.setContentView(Some(&scroll));
         window.setInitialFirstResponder(Some(&view));
         let bar = FormatBar::new(&window, mtm);
@@ -481,6 +503,43 @@ impl MarkdownDocument {
         let _ = self.ivars().main.set(Pane::new(view));
         let text = self.ivars().loaded.take();
         self.load(&text);
+    }
+
+    fn window(&self) -> Option<Retained<NSWindow>> {
+        self.windowControllers().firstObject()?.window()
+    }
+
+    /// A new document where nothing has been written, if this one is a file.
+    fn blank_document(&self) -> Option<Retained<MarkdownDocument>> {
+        self.fileURL()?;
+        let documents = NSDocumentController::sharedDocumentController(self.mtm()).documents();
+        documents
+            .iter()
+            .filter_map(|document| document.downcast::<MarkdownDocument>().ok())
+            .find(|document| {
+                document.fileURL().is_none()
+                    && !document.isDocumentEdited()
+                    && document.text().is_empty()
+                    && document
+                        .window()
+                        .is_some_and(|w| w.isVisible() && w.attachedSheet().is_none())
+            })
+    }
+
+    /// Puts the window where that of another document is.
+    fn take_place_of(&self, other: &MarkdownDocument) {
+        let (Some(new), Some(old)) = (self.window(), other.window()) else {
+            return;
+        };
+        if let Some(controller) = self.windowControllers().firstObject() {
+            controller.setShouldCascadeWindows(false);
+        }
+        new.setFrame_display(old.frame(), false);
+        let tabs = old.tabbedWindows().map_or(0, |tabs| tabs.len());
+        if tabs > 1 || old.styleMask().contains(NSWindowStyleMask::FullScreen) {
+            // Closing the old window then leaves this one in the same group.
+            old.addTabbedWindow_ordered(&new, NSWindowOrderingMode::Above);
+        }
     }
 
     /// Replaces the whole contents with what was read from disk.

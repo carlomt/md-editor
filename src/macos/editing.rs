@@ -6,6 +6,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::ptr;
 use std::rc::Rc;
 
@@ -14,13 +15,14 @@ use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadOnly, sel};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSBeep, NSEvent, NSParagraphStyleAttributeName, NSTextField,
-    NSTextInputClient, NSTextStorage, NSTextView,
+    NSAlert, NSAlertFirstButtonReturn, NSBeep, NSEvent, NSModalResponseOK, NSOpenPanel,
+    NSParagraphStyleAttributeName, NSTextField, NSTextInputClient, NSTextStorage, NSTextView,
 };
 use objc2_foundation::{
     NSArray, NSNotFound, NSObject, NSObjectNSDelayedPerforming, NSPoint, NSRange, NSRect,
     NSRunLoopCommonModes, NSSize, NSString,
 };
+use objc2_uniform_type_identifiers::UTTypeImage;
 use pulldown_cmark::Alignment;
 
 use super::document::{MarkdownDocument, font_size};
@@ -31,6 +33,7 @@ use super::table_view::{PlacedTable, TableLayout, cell_paragraph};
 use super::text_view::{Click, EditorView, Owner, PlacedImage};
 use super::theme;
 use crate::edit::{self, Block, Edit};
+use crate::export::image_markdown;
 use crate::markdown::{
     Document, Image, Kind, ListMarker, Run, Style, Table, Zone, dirty_range, flag,
 };
@@ -155,6 +158,14 @@ impl Owner for WeakOwner {
 
     fn copied(&self, view: &EditorView) -> Option<String> {
         self.0.load()?.copied(view)
+    }
+
+    fn dropped(&self, view: &EditorView, files: &[PathBuf]) -> bool {
+        let Some(doc) = self.0.load() else {
+            return false;
+        };
+        doc.pane_of(view)
+            .is_some_and(|pane| doc.insert_images(&pane, files))
     }
 
     fn find(&self, view: &EditorView, sender: Option<&AnyObject>) -> bool {
@@ -818,6 +829,78 @@ impl MarkdownDocument {
                 }
             },
         );
+    }
+
+    /// Asks for image files to insert.
+    pub fn ask_image(&self) {
+        let (Some(pane), Some(window)) = (self.active_pane(), self.windowForSheet()) else {
+            return;
+        };
+        let panel = NSOpenPanel::openPanel(self.mtm());
+        // SAFETY: the static is a valid constant.
+        panel.setAllowedContentTypes(&NSArray::from_slice(&[unsafe { UTTypeImage }]));
+        panel.setAllowsMultipleSelection(true);
+        let this = objc2::Message::retain(self);
+        let handler = {
+            let panel = panel.clone();
+            RcBlock::new(move |response| {
+                if response == NSModalResponseOK {
+                    let files: Vec<PathBuf> = panel
+                        .URLs()
+                        .iter()
+                        .filter_map(|url| Some(PathBuf::from(url.path()?.to_string())))
+                        .collect();
+                    this.insert_images(&pane, &files);
+                }
+            })
+        };
+        panel.beginSheetModalForWindow_completionHandler(&window, &handler);
+    }
+
+    /// Inserts images in place of the selection. Returns whether it is done.
+    fn insert_images(&self, pane: &Rc<Pane>, files: &[PathBuf]) -> bool {
+        let Some((doc, text)) = pane.contents() else {
+            return false;
+        };
+        let sel = pane.selection();
+        let source = self.ivars().source.get();
+        let on_table = pane.spot.is_none() && doc.zones().get(sel.start) == Some(&Zone::Table);
+        if sel.end > text.len() || (on_table && !source) {
+            beep(); // Images go in the cells, one at a time.
+            return true;
+        }
+        let folder = self.folder();
+        let images: Vec<String> = files
+            .iter()
+            .map(|file| image_markdown(file, folder.as_deref()))
+            .collect();
+        let mut new: Vec<u16> = images.join(" ").encode_utf16().collect();
+        let mut caret = new.len();
+        if !source {
+            if pane.spot.is_none()
+                && sel.is_empty()
+                && let Some(beside) = wysiwyg::beside_table(&doc, &text, sel.start, &new)
+            {
+                (new, caret) = beside;
+            }
+            let marks = Some(Vec::new());
+            if caret == new.len()
+                && let Some(change) = wysiwyg::replace(&doc, &text, sel.clone(), &new, marks)
+            {
+                self.perform(pane, change.edit);
+                return true;
+            }
+        }
+        let caret = sel.start + caret;
+        self.perform(
+            pane,
+            Edit {
+                range: sel,
+                text: new,
+                selection: caret..caret,
+            },
+        );
+        true
     }
 
     /// Asks for a line number and selects that line.

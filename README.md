@@ -10,7 +10,8 @@ else on screen.
   never appears. Bold, headings, lists and links are edited as in a word
   processor, and tables cell by cell.
 - **Images** appear in the text, from files next to the document or from the
-  internet. Downloading them can be turned off in the settings.
+  internet. Insert them with the button in the bar, or drop them from the Finder.
+  Downloading them can be turned off in the settings.
 - **Links** open in the default browser. Those to other Markdown files open in the
   editor.
 - **Formatting bar** below the title, as in TextEdit: headings, bold, italic,

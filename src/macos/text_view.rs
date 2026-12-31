@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::ptr::{self, NonNull};
 
 use objc2::rc::Retained;
@@ -9,13 +10,18 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSBezierPath, NSColor, NSCompositingOperation, NSEvent, NSImage, NSLayoutManager,
-    NSLayoutManagerDelegate, NSLineCapStyle, NSPasteboard, NSPasteboardTypeString, NSStringDrawing,
-    NSTextContainer, NSTextStorage, NSTextView,
+    NSLayoutManagerDelegate, NSLineCapStyle, NSPasteboard, NSPasteboardType,
+    NSPasteboardTypeFileURL, NSPasteboardTypeString, NSStringDrawing, NSTextContainer,
+    NSTextStorage, NSTextView,
 };
-use objc2_foundation::{NSNumber, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    NSArray, NSCopying, NSNumber, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString,
+    NSURL,
+};
 
 use super::table_view::PlacedTable;
 use super::theme;
+use crate::export::mime_type;
 use crate::markdown::Decoration;
 
 /// What was clicked, other than text.
@@ -32,6 +38,8 @@ pub trait Owner {
     fn clicked(&self, view: &EditorView, click: Option<Click>, event: &NSEvent) -> bool;
     /// Markdown for the pasteboard, or `None` to copy the text as it is.
     fn copied(&self, view: &EditorView) -> Option<String>;
+    /// Image files dropped or pasted. Returns whether they have been inserted.
+    fn dropped(&self, view: &EditorView, files: &[PathBuf]) -> bool;
     /// Returns whether the search has been passed to another view.
     fn find(&self, view: &EditorView, sender: Option<&AnyObject>) -> bool;
 }
@@ -109,6 +117,32 @@ define_class!(
                 ]
             }
             self.ivars().composing.set(false);
+        }
+
+        /// Files come before text, for images dropped or pasted from the Finder.
+        #[unsafe(method_id(readablePasteboardTypes))]
+        fn readable_types(&self) -> Retained<NSArray<NSPasteboardType>> {
+            let types: Retained<NSArray<NSPasteboardType>> =
+                unsafe { msg_send![super(self), readablePasteboardTypes] };
+            // SAFETY: the static is a valid AppKit constant.
+            let mut all = vec![unsafe { NSPasteboardTypeFileURL }.copy()];
+            all.extend(types.iter().filter(|t| **t != *all[0]).collect::<Vec<_>>());
+            NSArray::from_retained_slice(&all)
+        }
+
+        #[unsafe(method(readSelectionFromPasteboard:type:))]
+        fn read_selection(&self, pasteboard: &NSPasteboard, kind: &NSPasteboardType) -> bool {
+            // SAFETY: the statics are valid AppKit constants.
+            let (file, text) = unsafe { (NSPasteboardTypeFileURL, NSPasteboardTypeString) };
+            let images = image_files(pasteboard);
+            let owner = self.ivars().owner.get();
+            if !images.is_empty() && owner.is_some_and(|o| o.dropped(self, &images)) {
+                true
+            } else {
+                // Other files are pasted as their name.
+                let kind = if *kind == *file { text } else { kind };
+                unsafe { msg_send![super(self), readSelectionFromPasteboard: pasteboard, type: kind] }
+            }
         }
 
         #[unsafe(method(copy:))]
@@ -197,6 +231,7 @@ impl EditorView {
         let this: Retained<Self> =
             unsafe { msg_send![super(this), initWithFrame: frame, textContainer: &*container] };
         layout.setDelegate(Some(ProtocolObject::from_ref(&*this)));
+        this.updateDragTypeRegistration();
         this
     }
 
@@ -519,6 +554,22 @@ impl EditorView {
             }
         }
     }
+}
+
+/// The image files in a pasteboard, if there is nothing else in it.
+fn image_files(pasteboard: &NSPasteboard) -> Vec<PathBuf> {
+    let Some(items) = pasteboard.pasteboardItems() else {
+        return Vec::new();
+    };
+    let files = items.iter().map(|item| {
+        // SAFETY: the static is a valid AppKit constant.
+        let address = item.stringForType(unsafe { NSPasteboardTypeFileURL })?;
+        // The Finder can give a reference instead of a path.
+        let path = NSURL::URLWithString(&address)?.filePathURL()?.path()?;
+        let path = PathBuf::from(path.to_string());
+        mime_type(&path).map(|_| path)
+    });
+    files.collect::<Option<Vec<_>>>().unwrap_or_default()
 }
 
 /// Shows that something drawn over the text is selected.

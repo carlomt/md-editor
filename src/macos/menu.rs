@@ -264,6 +264,11 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
     ] {
         m.item(title, action, "");
     }
+    m.item(
+        tr("Insert Image…", "Inserisci immagine…"),
+        sel!(mdeInsertImage:),
+        "",
+    );
     let table = Builder::new(tr("Table", "Tabella"), mtm);
     table.item(
         tr("Insert Table", "Inserisci tabella"),

@@ -169,6 +169,13 @@ impl FormatBar {
         );
         let link = button("link", tr("Link (⌘K)", "Link (⌘K)"), sel!(insertLink:), mtm);
         stack.addView_inGravity(&link, NSStackViewGravity::Leading);
+        let image = button(
+            "photo",
+            tr("Insert image", "Inserisci immagine"),
+            sel!(mdeInsertImage:),
+            mtm,
+        );
+        stack.addView_inGravity(&image, NSStackViewGravity::Leading);
         let table = button(
             "tablecells",
             tr("Insert table", "Inserisci tabella"),
