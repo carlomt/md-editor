@@ -6,6 +6,7 @@ rust-version = "1.88"
 description = "A small native Markdown editor for macOS, written in Rust"
 repository = "https://github.com/carlomt/md-editor"
 readme = "README.md"
+license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]

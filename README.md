@@ -81,3 +81,12 @@ Everything outside of `src/macos/` is platform independent and covered by
 
 Built with [objc2](https://github.com/madsmtm/objc2) and
 [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark).
+
+## License
+
+Copyright © 2026 carlomt
+
+MD Editor is free software: you can redistribute it and modify it under the terms
+of the GNU General Public License, version 3 or (at your option) any later
+version. Modified versions that you distribute must be under the same license.
+See [LICENSE](LICENSE).
